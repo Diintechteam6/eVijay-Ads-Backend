@@ -1,0 +1,19 @@
+const express = require('express');
+const clientController = require('../controllers/clientController');
+const { authenticate, requirePortal, requireClientTenant } = require('../middleware/auth');
+
+const router = express.Router();
+
+router.use(authenticate, requirePortal('CLIENT'), requireClientTenant);
+
+router.get('/home', clientController.getClientHome);
+router.get('/campaigns', clientController.listClientCampaignsAndVehicles);
+router.post('/campaigns', clientController.createClientCampaign);
+router.get('/campaigns/:campaignId/report', clientController.downloadCampaignReport);
+router.get('/vehicles/:assignmentId', clientController.getClientVehicleDetail);
+router.get('/billing', clientController.getClientBilling);
+router.get('/invoices/:invoiceId/download', clientController.downloadInvoice);
+router.get('/requests', clientController.listClientSupportRequests);
+router.post('/requests', clientController.createClientSupportRequest);
+
+module.exports = router;
