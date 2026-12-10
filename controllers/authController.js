@@ -331,11 +331,11 @@ async function googleLogin(req, res) {
   const { portal, id_token, credential } = req.body || {};
   const targetPortal = String(portal || '').trim().toUpperCase();
 
-  if (targetPortal === 'ADMIN') {
-    throw new AppError(403, 'Google Login is disabled for Admin portal. Please use email and password.');
+  if (targetPortal === 'SUPER_ADMIN' || targetPortal === 'SUPERADMIN') {
+    throw new AppError(403, 'Google Login is disabled for Super Admin. Please use email and password.');
   }
-  if (!['CLIENT', 'PARTNER'].includes(targetPortal)) {
-    throw new AppError(400, 'portal must be CLIENT or PARTNER');
+  if (!['ADMIN', 'CLIENT', 'PARTNER'].includes(targetPortal)) {
+    throw new AppError(400, 'portal must be ADMIN, CLIENT, or PARTNER');
   }
 
   const token = id_token || credential;
@@ -352,6 +352,15 @@ async function googleLogin(req, res) {
   if (user) {
     if (user.status === 'SUSPENDED' || user.status === 'INACTIVE') {
       throw new AppError(403, `Account is ${user.status.toLowerCase()}. Contact support.`);
+    }
+
+    if (targetPortal === 'ADMIN') {
+      if (user.role_code === 'SUPER_ADMIN') {
+        throw new AppError(403, 'Google Login is disabled for Super Admin accounts. Please use email and password on /superadmin/login.');
+      }
+      if (user.status !== 'ACTIVE') {
+        throw new AppError(403, `Admin account is ${user.status.toLowerCase()}`);
+      }
     }
 
     if (targetPortal === 'CLIENT') {
@@ -390,7 +399,26 @@ async function googleLogin(req, res) {
     if (!user.avatar_url && googleProfile.picture) user.avatar_url = googleProfile.picture;
     user.auth_provider = user.password_hash ? 'BOTH' : 'GOOGLE';
     await user.save();
+
+    if (targetPortal === 'ADMIN' && user.two_factor_enabled) {
+      const otp = await createOtpEntry('ADMIN', user.email || user.mobile, 'ADMIN_2FA');
+      const challengeToken = signJwt(
+        { sub: String(user._id), portal: 'ADMIN', identifier: user.email || user.mobile, type: '2fa_challenge' },
+        env.JWT_SECRET,
+        300
+      );
+      return res.json({
+        requires_2fa: true,
+        challenge_token: challengeToken,
+        message: '2FA verification code generated',
+        ...(env.NODE_ENV !== 'production' ? { demo_otp: otp.code } : {})
+      });
+    }
   } else {
+    if (targetPortal === 'ADMIN') {
+      throw new AppError(403, `No Admin staff account found for ${googleProfile.email}. Ask Super Admin to add your email in Staff & Settings.`);
+    }
+
     user = await withTransaction(async (session) => {
       const userUid = await nextCode('users', 'USR', 4, session);
 

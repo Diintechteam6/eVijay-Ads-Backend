@@ -109,7 +109,7 @@ test('verifyGoogleIdToken verifies valid RS256 Google JWT and rejects invalid au
   );
 });
 
-test('POST /api/auth/google blocks ADMIN / SUPER_ADMIN portal and invalid portals', async () => {
+test('POST /api/auth/google blocks SUPER_ADMIN and invalid portals', async () => {
   const prevClientId = env.GOOGLE_CLIENT_ID;
   env.GOOGLE_CLIENT_ID = '123456-test.apps.googleusercontent.com';
 
@@ -120,19 +120,26 @@ test('POST /api/auth/google blocks ADMIN / SUPER_ADMIN portal and invalid portal
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    const adminRes = await fetch(`${baseUrl}/api/auth/google`, {
+    const superAdminRes = await fetch(`${baseUrl}/api/auth/google`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ portal: 'SUPER_ADMIN', id_token: 'dummy.jwt.token' })
+    });
+    assert.equal(superAdminRes.status, 403);
+    const superAdminJson = await superAdminRes.json();
+    assert.match(superAdminJson.error, /Super Admin/i);
+
+    const adminMalformedTokenRes = await fetch(`${baseUrl}/api/auth/google`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ portal: 'ADMIN', id_token: 'dummy.jwt.token' })
     });
-    assert.equal(adminRes.status, 403);
-    const adminJson = await adminRes.json();
-    assert.match(adminJson.error, /Admin portal/i);
+    assert.equal(adminMalformedTokenRes.status, 401);
 
     const badPortalRes = await fetch(`${baseUrl}/api/auth/google`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ portal: 'SUPER_ADMIN', id_token: 'dummy.jwt.token' })
+      body: JSON.stringify({ portal: 'UNKNOWN', id_token: 'dummy.jwt.token' })
     });
     assert.equal(badPortalRes.status, 400);
   } finally {
