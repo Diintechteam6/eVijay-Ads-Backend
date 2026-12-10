@@ -4,7 +4,7 @@ const partnerSchema = new mongoose.Schema({
   partner_code: { type: String, required: true, unique: true },
   user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
   full_name: { type: String, required: true },
-  mobile: { type: String, required: true },
+  mobile: { type: String, default: null },
   alternate_mobile: { type: String, default: null },
   city: { type: String, required: true },
   operating_zone: { type: String, default: null },
@@ -151,11 +151,34 @@ const installationVerificationSchema = new mongoose.Schema({
 });
 applySchemaOptions(installationVerificationSchema);
 
+const marketplaceListingSchema = new mongoose.Schema({
+  listing_code: { type: String, required: true, unique: true },
+  partner_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Partner', required: true, index: true },
+  seller_name: { type: String, required: true },
+  seller_mobile: { type: String, required: true },
+  vehicle_category: { type: String, enum: ['E_RICKSHAW', 'TAXI_CAB'], default: 'E_RICKSHAW' },
+  brand_model: { type: String, required: true },
+  condition: { type: String, enum: ['NEW', 'USED'], default: 'USED' },
+  year: { type: String, required: true },
+  km_driven: { type: Number, default: 0 },
+  price: { type: Number, required: true },
+  battery_info: { type: String, default: null },
+  range_km: { type: String, default: null },
+  ownership: { type: String, default: null },
+  city: { type: String, required: true },
+  operating_area: { type: String, default: null },
+  description: { type: String, default: null },
+  photos: { type: [String], default: [] },
+  status: { type: String, enum: ['ACTIVE', 'SOLD', 'REMOVED'], default: 'ACTIVE', index: true }
+});
+applySchemaOptions(marketplaceListingSchema);
+
 module.exports = {
   Partner: mongoose.model('Partner', partnerSchema, 'partners'),
   Vehicle: mongoose.model('Vehicle', vehicleSchema, 'vehicles'),
   VehicleAdAssignment: mongoose.model('VehicleAdAssignment', vehicleAdAssignmentSchema, 'vehicle_ad_assignments'),
   AdStatusHistory: mongoose.model('AdStatusHistory', adStatusHistorySchema, 'ad_status_history'),
   GpsLocationLog: mongoose.model('GpsLocationLog', gpsLocationLogSchema, 'gps_location_logs'),
-  InstallationVerification: mongoose.model('InstallationVerification', installationVerificationSchema, 'installation_verifications')
+  InstallationVerification: mongoose.model('InstallationVerification', installationVerificationSchema, 'installation_verifications'),
+  MarketplaceListing: mongoose.model('MarketplaceListing', marketplaceListingSchema, 'marketplace_listings')
 };

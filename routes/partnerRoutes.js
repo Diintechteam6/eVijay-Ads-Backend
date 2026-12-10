@@ -17,5 +17,8 @@ router.post('/gps-consent', partnerController.updateGpsConsent);
 router.post('/gps', partnerController.uploadGpsPoints);
 router.get('/tickets', partnerController.listPartnerTickets);
 router.post('/tickets', partnerController.createPartnerTicket);
+router.get('/marketplace', partnerController.listMarketplaceListings);
+router.post('/marketplace', partnerController.createMarketplaceListing);
+router.patch('/marketplace/:id/status', partnerController.updateMarketplaceListingStatus);
 
 module.exports = router;

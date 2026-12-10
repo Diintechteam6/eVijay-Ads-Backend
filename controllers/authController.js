@@ -13,6 +13,7 @@ const {
   maskVehicleRegistration
 } = require('../utils/crypto');
 const { nextCode } = require('../utils/codes');
+const { verifyGoogleIdToken } = require('../utils/googleAuth');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog } = require('../utils/audit');
 const { AppError } = require('../middleware/error');
@@ -79,6 +80,8 @@ async function buildUserResponse(userId) {
     name: user.name,
     email: user.email,
     mobile: user.mobile,
+    auth_provider: user.auth_provider || 'LOCAL',
+    avatar_url: user.avatar_url || null,
     two_factor_enabled: Boolean(user.two_factor_enabled),
     status: user.status,
     permissions: role ? role.permissions : []
@@ -313,6 +316,164 @@ async function partnerLogin(req, res) {
   await writeAuditLog({
     actor: user,
     action: 'PARTNER_LOGIN',
+    entityType: 'users',
+    entityId: user._id,
+    ipAddress: req.ip
+  });
+
+  res.json({
+    ...tokens,
+    user: await buildUserResponse(user._id)
+  });
+}
+
+async function googleLogin(req, res) {
+  const { portal, id_token, credential } = req.body || {};
+  const targetPortal = String(portal || '').trim().toUpperCase();
+
+  if (targetPortal === 'ADMIN') {
+    throw new AppError(403, 'Google Login is disabled for Admin portal. Please use email and password.');
+  }
+  if (!['CLIENT', 'PARTNER'].includes(targetPortal)) {
+    throw new AppError(400, 'portal must be CLIENT or PARTNER');
+  }
+
+  const token = id_token || credential;
+  const googleProfile = await verifyGoogleIdToken(token);
+
+  let user = await User.findOne({
+    portal: targetPortal,
+    $or: [
+      { google_id: googleProfile.google_id },
+      { email_lower: googleProfile.email_lower }
+    ]
+  });
+
+  if (user) {
+    if (user.status === 'SUSPENDED' || user.status === 'INACTIVE') {
+      throw new AppError(403, `Account is ${user.status.toLowerCase()}. Contact support.`);
+    }
+
+    if (targetPortal === 'CLIENT') {
+      const cu = await ClientUser.findOne({ user_id: user._id });
+      const client = cu ? await Client.findById(cu.client_id).lean() : null;
+      if (!cu || !client || client.status !== 'ACTIVE') {
+        throw new AppError(403, 'Client organization is suspended or inactive');
+      }
+      if (user.status === 'INVITED' || cu.status === 'INVITED') {
+        user.status = 'ACTIVE';
+        user.invite_token = null;
+        user.invite_expires_at = null;
+        cu.status = 'ACTIVE';
+        await cu.save();
+      } else if (cu.status !== 'ACTIVE') {
+        throw new AppError(403, 'Client membership is suspended or inactive');
+      }
+    }
+
+    if (targetPortal === 'PARTNER') {
+      const partner = await Partner.findOne({ user_id: user._id });
+      if (!partner) {
+        throw new AppError(403, 'Partner profile missing');
+      }
+      if (partner.approval_status === 'SUSPENDED') {
+        throw new AppError(403, 'Partner account is suspended. Contact eVijay Ads support.');
+      }
+      if (!partner.driver_photo_url && googleProfile.picture) {
+        partner.driver_photo_url = googleProfile.picture;
+        await partner.save();
+      }
+    }
+
+    user.google_id = googleProfile.google_id;
+    if (!user.email) user.email = googleProfile.email;
+    if (!user.avatar_url && googleProfile.picture) user.avatar_url = googleProfile.picture;
+    user.auth_provider = user.password_hash ? 'BOTH' : 'GOOGLE';
+    await user.save();
+  } else {
+    user = await withTransaction(async (session) => {
+      const userUid = await nextCode('users', 'USR', 4, session);
+
+      if (targetPortal === 'CLIENT') {
+        const emailRegex = new RegExp(`^${googleProfile.email_lower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+        let clientDoc = await Client.findOne({ email: emailRegex }).session(session || null);
+        if (clientDoc && clientDoc.status !== 'ACTIVE') {
+          throw new AppError(403, 'Client organization is suspended or inactive');
+        }
+
+        if (!clientDoc) {
+          const clientCode = await nextCode('clients', 'CL', 4, session);
+          const [createdClient] = await Client.create([{
+            client_code: clientCode,
+            company_name: googleProfile.name,
+            brand_name: googleProfile.name,
+            contact_person: googleProfile.name,
+            mobile: null,
+            email: googleProfile.email,
+            logo_url: googleProfile.picture,
+            status: 'ACTIVE',
+            gps_detail_level: 'PRECISE',
+            allow_campaign_creation: false,
+            allow_assignment_requests: true,
+            allow_support_requests: true
+          }], session ? { session } : {});
+          clientDoc = createdClient;
+        }
+
+        const [createdUser] = await User.create([{
+          user_uid: userUid,
+          portal: 'CLIENT',
+          role_code: 'CLIENT_OWNER',
+          name: googleProfile.name,
+          email: googleProfile.email,
+          google_id: googleProfile.google_id,
+          auth_provider: 'GOOGLE',
+          avatar_url: googleProfile.picture,
+          status: 'ACTIVE'
+        }], session ? { session } : {});
+
+        await ClientUser.create([{
+          client_id: clientDoc._id,
+          user_id: createdUser._id,
+          client_role: 'CLIENT_OWNER',
+          status: 'ACTIVE'
+        }], session ? { session } : {});
+
+        return createdUser;
+      }
+
+      const [createdUser] = await User.create([{
+        user_uid: userUid,
+        portal: 'PARTNER',
+        role_code: 'PARTNER',
+        name: googleProfile.name,
+        email: googleProfile.email,
+        google_id: googleProfile.google_id,
+        auth_provider: 'GOOGLE',
+        avatar_url: googleProfile.picture,
+        status: 'PENDING'
+      }], session ? { session } : {});
+
+      const partnerCode = await nextCode('partners', 'PT', 4, session);
+      await Partner.create([{
+        partner_code: partnerCode,
+        user_id: createdUser._id,
+        full_name: googleProfile.name,
+        mobile: null,
+        city: 'Lucknow',
+        driver_photo_url: googleProfile.picture,
+        approval_status: 'PENDING',
+        gps_consent_given: false
+      }], session ? { session } : {});
+
+      return createdUser;
+    });
+  }
+
+  const tokens = await issueTokensForUser(user, req);
+  await writeAuditLog({
+    actor: user,
+    action: `${targetPortal}_GOOGLE_LOGIN`,
     entityType: 'users',
     entityId: user._id,
     ipAddress: req.ip
@@ -660,6 +821,7 @@ module.exports = {
   verifyAdmin2FA,
   clientLogin,
   partnerLogin,
+  googleLogin,
   requestOtp,
   verifyOtpLogin,
   partnerRegister,

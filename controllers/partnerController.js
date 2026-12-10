@@ -20,13 +20,14 @@ const {
   WithdrawalRequest,
   SupportTicket,
   GpsLocationLog,
+  MarketplaceListing,
   User,
   serialize
 } = require('../model');
 
 async function getPartnerAds(req, res) {
   const partnerId = req.partnerId;
-  await expireOverdueAssignments().catch(() => {});
+  await expireOverdueAssignments().catch(() => { });
 
   const [partner, vehicle, activeOrPaused, previousAdsDocs, openAdRequest, allEarnings] = await Promise.all([
     Partner.findById(partnerId).select('partner_code approval_status approval_reason').lean(),
@@ -91,23 +92,23 @@ async function getPartnerAds(req, res) {
   const isRunning = activeOrPaused && activeOrPaused.status === 'ACTIVE';
   const uiState = isRunning
     ? {
-        status_badge: 'RUNNING',
-        color: 'GREEN',
-        request_button_enabled: false,
-        message: 'Advertisement is currently running on your E-Rickshaw.'
-      }
+      status_badge: 'RUNNING',
+      color: 'GREEN',
+      request_button_enabled: false,
+      message: 'Advertisement is currently running on your E-Rickshaw.'
+    }
     : {
-        status_badge: activeOrPaused && activeOrPaused.status === 'PAUSED' ? 'PAUSED' : 'NO_ACTIVE_AD',
-        color: 'RED',
-        request_button_enabled: partner.approval_status === 'APPROVED',
-        button_label: 'I WANT AN AD',
-        open_request: openAdRequest ? serialize(openAdRequest) : null,
-        message: partner.approval_status !== 'APPROVED'
-          ? `Your account status is ${partner.approval_status}. Admin approval is required before requesting an ad.`
-          : (openAdRequest
-              ? `Ad request ${openAdRequest.ticket_code} received (${openAdRequest.status}). Our team will contact you.`
-              : 'Tap I WANT AN AD to notify the eVijay Ads team for your next Stepney Cover.')
-      };
+      status_badge: activeOrPaused && activeOrPaused.status === 'PAUSED' ? 'PAUSED' : 'NO_ACTIVE_AD',
+      color: 'RED',
+      request_button_enabled: partner.approval_status === 'APPROVED',
+      button_label: 'I WANT AN AD',
+      open_request: openAdRequest ? serialize(openAdRequest) : null,
+      message: partner.approval_status !== 'APPROVED'
+        ? `Your account status is ${partner.approval_status}. Admin approval is required before requesting an ad.`
+        : (openAdRequest
+          ? `Ad request ${openAdRequest.ticket_code} received (${openAdRequest.status}). Our team will contact you.`
+          : 'Tap I WANT AN AD to notify the eVijay Ads team for your next Stepney Cover.')
+    };
 
   res.json({
     partner_approval_status: partner.approval_status,
@@ -205,14 +206,14 @@ async function createAdRequest(req, res) {
 
 async function getPartnerEarnings(req, res) {
   const partnerId = req.partnerId;
-  await expireOverdueAssignments().catch(() => {});
+  await expireOverdueAssignments().catch(() => { });
 
   const activeForSync = await VehicleAdAssignment.find({ partner_id: partnerId, status: 'ACTIVE' })
     .select('_id')
     .lean();
   const todayStr = new Date().toISOString().slice(0, 10);
   for (const a of activeForSync) {
-    await syncAssignmentEarnings(a._id, todayStr, req.user).catch(() => {});
+    await syncAssignmentEarnings(a._id, todayStr, req.user).catch(() => { });
   }
 
   const [summary, currentAsn, ledgerDocs, payouts, withdrawalDocs] = await Promise.all([
@@ -531,6 +532,101 @@ async function createPartnerTicket(req, res) {
   res.status(201).json({ ticket });
 }
 
+async function listMarketplaceListings(req, res) {
+  const docs = await MarketplaceListing.find({ status: 'ACTIVE' })
+    .sort({ _id: -1 })
+    .limit(100)
+    .lean();
+
+  const listings = docs.map((d) => ({
+    ...serialize(d),
+    is_mine: String(d.partner_id) === String(req.partnerId)
+  }));
+
+  res.json({ listings });
+}
+
+async function createMarketplaceListing(req, res) {
+  const {
+    vehicle_category = 'E_RICKSHAW',
+    brand_model,
+    condition = 'USED',
+    year,
+    km_driven = 0,
+    price,
+    battery_info,
+    range_km,
+    ownership,
+    city,
+    operating_area,
+    description,
+    photos = [],
+    seller_mobile
+  } = req.body || {};
+
+  const priceNum = Number(price);
+  if (!Number.isFinite(priceNum) || priceNum <= 0) {
+    throw new AppError(400, 'Valid vehicle price greater than 0 is required');
+  }
+  const safeCond = condition === 'NEW' ? 'NEW' : 'USED';
+  const safeCat = vehicle_category === 'TAXI_CAB' ? 'TAXI_CAB' : 'E_RICKSHAW';
+  const partner = await Partner.findById(req.partnerId).select('full_name mobile city operating_zone').lean();
+  if (!partner) throw new AppError(404, 'Partner profile not found');
+
+  const listingCode = await nextCode('marketplace_listings', 'MKT', 4);
+  const savedPhotos = Array.isArray(photos)
+    ? photos.slice(0, 5).map((p) => saveBase64Asset(p, 'vehicles', listingCode)).filter(Boolean)
+    : [];
+
+  const doc = await MarketplaceListing.create({
+    listing_code: listingCode,
+    partner_id: req.partnerId,
+    seller_name: partner.full_name,
+    seller_mobile: String(seller_mobile || partner.mobile || '').trim(),
+    vehicle_category: safeCat,
+    brand_model: String(brand_model || (safeCat === 'TAXI_CAB' ? 'Taxi / Cab' : 'e-Rickshaw')).trim(),
+    condition: safeCond,
+    year: String(year || new Date().getFullYear()),
+    km_driven: Math.max(0, Number(km_driven || 0)),
+    price: priceNum,
+    battery_info: battery_info ? String(battery_info).trim() : null,
+    range_km: range_km ? String(range_km).trim() : null,
+    ownership: ownership ? String(ownership).trim() : null,
+    city: String(city || partner.city || 'Lucknow').trim(),
+    operating_area: operating_area ? String(operating_area).trim() : partner.operating_zone || null,
+    description: description ? String(description).trim() : null,
+    photos: savedPhotos,
+    status: 'ACTIVE'
+  });
+
+  const listing = { ...serialize(doc), is_mine: true };
+  await writeAuditLog({
+    actor: req.user,
+    action: 'MARKETPLACE_LISTING_CREATED',
+    entityType: 'marketplace_listings',
+    entityId: listing.id,
+    after: { listing_code: listing.listing_code, brand_model: listing.brand_model, price: listing.price }
+  });
+
+  res.status(201).json({ listing });
+}
+
+async function updateMarketplaceListingStatus(req, res) {
+  const { id } = req.params;
+  const { status } = req.body || {};
+  if (!['SOLD', 'REMOVED', 'ACTIVE'].includes(status)) {
+    throw new AppError(400, 'status must be SOLD, REMOVED, or ACTIVE');
+  }
+  const existing = await MarketplaceListing.findById(id);
+  if (!existing) throw new AppError(404, 'Listing not found');
+  if (String(existing.partner_id) !== String(req.partnerId)) {
+    throw new AppError(403, 'You can only update your own vehicle listing');
+  }
+  existing.status = status;
+  await existing.save();
+  res.json({ listing: { ...serialize(existing), is_mine: true } });
+}
+
 module.exports = {
   getPartnerAds,
   createAdRequest,
@@ -542,5 +638,8 @@ module.exports = {
   updateGpsConsent,
   uploadGpsPoints,
   listPartnerTickets,
-  createPartnerTicket
+  createPartnerTicket,
+  listMarketplaceListings,
+  createMarketplaceListing,
+  updateMarketplaceListingStatus
 };

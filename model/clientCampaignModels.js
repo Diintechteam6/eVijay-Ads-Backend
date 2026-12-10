@@ -5,7 +5,7 @@ const clientSchema = new mongoose.Schema({
   company_name: { type: String, required: true },
   brand_name: { type: String, default: null },
   contact_person: { type: String, required: true },
-  mobile: { type: String, required: true },
+  mobile: { type: String, default: null },
   email: { type: String, required: true },
   billing_address: { type: String, default: null },
   gstin: { type: String, default: null },

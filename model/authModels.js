@@ -24,6 +24,9 @@ const userSchema = new mongoose.Schema({
   mobile: { type: String, default: null },
   password_hash: { type: String, default: null },
   pin_hash: { type: String, default: null },
+  google_id: { type: String, default: null },
+  auth_provider: { type: String, enum: ['LOCAL', 'GOOGLE', 'BOTH'], default: 'LOCAL' },
+  avatar_url: { type: String, default: null },
   two_factor_enabled: { type: Boolean, default: false },
   two_factor_secret: { type: String, default: null },
   status: { type: String, enum: ['ACTIVE', 'PENDING', 'SUSPENDED', 'INACTIVE', 'INVITED'], default: 'ACTIVE' },
@@ -42,6 +45,10 @@ userSchema.index(
 userSchema.index(
   { portal: 1, mobile: 1 },
   { unique: true, partialFilterExpression: { mobile: { $type: 'string' } } }
+);
+userSchema.index(
+  { portal: 1, google_id: 1 },
+  { unique: true, partialFilterExpression: { google_id: { $type: 'string' } } }
 );
 
 const userSessionSchema = new mongoose.Schema({

@@ -8,6 +8,7 @@ router.post('/admin/login', authController.adminLogin);
 router.post('/admin/verify-2fa', authController.verifyAdmin2FA);
 router.post('/client/login', authController.clientLogin);
 router.post('/partner/login', authController.partnerLogin);
+router.post('/google', authController.googleLogin);
 router.post('/otp/request', authController.requestOtp);
 router.post('/otp/verify', authController.verifyOtpLogin);
 router.post('/partner/register', authController.partnerRegister);

@@ -21,5 +21,6 @@ module.exports = {
   GPS_GAP_MINUTES: Number(process.env.GPS_GAP_MINUTES || 15),
   GPS_RETENTION_DAYS: Number(process.env.GPS_RETENTION_DAYS || 180),
   SUPPORT_PHONE: process.env.SUPPORT_PHONE || '+91-9876543210',
-  CORS_ORIGIN: process.env.CORS_ORIGIN || '*'
+  CORS_ORIGIN: process.env.CORS_ORIGIN || '*',
+  GOOGLE_CLIENT_ID: (process.env.GOOGLE_CLIENT_ID || '').trim()
 };
