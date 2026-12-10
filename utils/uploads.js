@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const env = require('../config/env');
 const { AppError } = require('../middleware/error');
 
-const ALLOWED_CATEGORIES = new Set(['logos', 'creatives', 'vehicles', 'partners', 'installations', 'documents']);
+const ALLOWED_CATEGORIES = new Set(['logos', 'creatives', 'vehicles', 'partners', 'clients', 'installations', 'documents']);
 
 function saveBase64Asset(dataUrl, category = 'creatives', prefix = 'asset') {
   if (!dataUrl || typeof dataUrl !== 'string') return null;

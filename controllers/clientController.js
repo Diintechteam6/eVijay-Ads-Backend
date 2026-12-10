@@ -1,8 +1,10 @@
 const { nextCode, getSetting, isValidObjectId } = require('../utils/codes');
 const { computeGpsFreshness, detectRouteGaps, applyClientGpsPolicy, toIsoTimestamp } = require('../utils/gps');
 const { writeAuditLog } = require('../utils/audit');
+const { saveBase64Asset } = require('../utils/uploads');
 const { AppError } = require('../middleware/error');
 const {
+  User,
   Client,
   Campaign,
   VehicleAdAssignment,
@@ -508,6 +510,44 @@ async function listClientSupportRequests(req, res) {
   res.json({ tickets: docs.map(serialize) });
 }
 
+async function updateClientProfile(req, res) {
+  const { name, mobile, brand_name, company_name, contact_person, avatar_photo } = req.body || {};
+
+  const [user, client] = await Promise.all([
+    User.findById(req.user._id),
+    Client.findById(req.clientId)
+  ]);
+  if (!user || !client) throw new AppError(404, 'Client profile not found');
+
+  if (typeof name === 'string' && name.trim()) user.name = name.trim();
+  if (mobile !== undefined) user.mobile = String(mobile || '').trim() || null;
+
+  if (avatar_photo) {
+    user.avatar_url = saveBase64Asset(avatar_photo, 'clients', client.client_code || 'client');
+  }
+
+  if (typeof brand_name === 'string' && brand_name.trim()) client.brand_name = brand_name.trim();
+  if (typeof company_name === 'string' && company_name.trim()) client.company_name = company_name.trim();
+  if (contact_person !== undefined) client.contact_person = String(contact_person || '').trim() || client.contact_person;
+  if (mobile !== undefined) client.mobile = String(mobile || '').trim() || client.mobile;
+
+  await Promise.all([user.save(), client.save()]);
+
+  res.json({
+    user: {
+      ...req.user,
+      id: String(user._id),
+      name: user.name,
+      email: user.email,
+      mobile: user.mobile,
+      avatar_url: user.avatar_url || null,
+      client_name: client.company_name,
+      brand_name: client.brand_name
+    },
+    client: serialize(client)
+  });
+}
+
 module.exports = {
   getClientHome,
   listClientCampaignsAndVehicles,
@@ -517,5 +557,6 @@ module.exports = {
   downloadCampaignReport,
   createClientCampaign,
   createClientSupportRequest,
-  listClientSupportRequests
+  listClientSupportRequests,
+  updateClientProfile
 };

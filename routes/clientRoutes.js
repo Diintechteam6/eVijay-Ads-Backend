@@ -7,6 +7,7 @@ const router = express.Router();
 router.use(authenticate, requirePortal('CLIENT'), requireClientTenant);
 
 router.get('/home', clientController.getClientHome);
+router.patch('/profile', clientController.updateClientProfile);
 router.get('/campaigns', clientController.listClientCampaignsAndVehicles);
 router.post('/campaigns', clientController.createClientCampaign);
 router.get('/campaigns/:campaignId/report', clientController.downloadCampaignReport);
