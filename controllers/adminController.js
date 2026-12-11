@@ -14,6 +14,24 @@ const {
 } = require('../services/assignmentService');
 const { computeAssignmentDayStats } = require('../services/earningsService');
 const { AppError } = require('../middleware/error');
+
+function getAdminCityScope(req) {
+  if (req.user?.role_code === 'SUPER_ADMIN') return null;
+  const city = String(req.user?.assigned_city || '').trim();
+  return city || null;
+}
+
+function buildExactCityRegex(city) {
+  return new RegExp(`^${String(city).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+}
+
+function assertCityAccess(req, targetCity, entityLabel = 'record') {
+  const scope = getAdminCityScope(req);
+  if (!scope) return;
+  if (!targetCity || String(targetCity).trim().toLowerCase() !== scope.toLowerCase()) {
+    throw new AppError(403, `City Admin access is restricted to ${scope} (${entityLabel} belongs to ${targetCity || 'another city'})`);
+  }
+}
 const {
   User,
   RolePermission,
@@ -39,6 +57,9 @@ const {
 } = require('../model');
 
 async function getOverview(req, res) {
+  const cityScope = getAdminCityScope(req);
+  const cityFilter = cityScope ? { city: buildExactCityRegex(cityScope) } : {};
+
   const [
     clients,
     partners,
@@ -48,28 +69,40 @@ async function getOverview(req, res) {
     campaigns,
     invoices,
     earnings,
-    unresolvedTickets,
-    pendingAdRequests,
     staleMins,
     unavailMins
   ] = await Promise.all([
     Client.find().select('status company_name').lean(),
-    Partner.find().select('approval_status').lean(),
-    Vehicle.find().lean(),
-    VehicleAdAssignment.find({ status: { $in: ['ACTIVE', 'PAUSED'] } }).lean(),
-    VehicleAdAssignment.find({ status: { $in: ['STOPPED', 'PAUSED'] } })
+    Partner.find(cityFilter).select('_id approval_status').lean(),
+    Vehicle.find(cityFilter).lean(),
+    VehicleAdAssignment.find({ status: { $in: ['ACTIVE', 'PAUSED'] }, ...cityFilter }).lean(),
+    VehicleAdAssignment.find({ status: { $in: ['STOPPED', 'PAUSED'] }, ...cityFilter })
       .sort({ updated_at: -1 })
       .limit(8)
       .populate('vehicle_id', 'vehicle_code registration_number')
       .populate('campaign_id', 'name')
       .lean(),
-    Campaign.find().populate('client_id', 'company_name').lean(),
-    ClientInvoice.find({ status: { $ne: 'VOID' } }).lean(),
-    PartnerEarning.find().lean(),
-    SupportTicket.countDocuments({ status: { $in: ['OPEN', 'IN_PROGRESS', 'SCHEDULED'] } }),
-    SupportTicket.countDocuments({ ticket_type: 'AD_REQUEST', status: { $in: ['OPEN', 'IN_PROGRESS', 'SCHEDULED'] } }),
+    Campaign.find(cityFilter).populate('client_id', 'company_name').lean(),
+    cityScope ? Promise.resolve([]) : ClientInvoice.find({ status: { $ne: 'VOID' } }).lean(),
+    cityScope ? Promise.resolve([]) : PartnerEarning.find().lean(),
     getSetting('gps_stale_minutes', 5),
     getSetting('gps_unavailable_minutes', 60)
+  ]);
+
+  let ticketScopeFilter = {};
+  if (cityScope) {
+    const scopedPartnerIds = partners.map((p) => p._id);
+    const scopedVehicleIds = vehicles.map((v) => v._id);
+    ticketScopeFilter = {
+      $or: [
+        { partner_id: { $in: scopedPartnerIds } },
+        { vehicle_id: { $in: scopedVehicleIds } }
+      ]
+    };
+  }
+  const [unresolvedTickets, pendingAdRequests] = await Promise.all([
+    SupportTicket.countDocuments({ status: { $in: ['OPEN', 'IN_PROGRESS', 'SCHEDULED'] }, ...ticketScopeFilter }),
+    SupportTicket.countDocuments({ ticket_type: 'AD_REQUEST', status: { $in: ['OPEN', 'IN_PROGRESS', 'SCHEDULED'] }, ...ticketScopeFilter })
   ]);
 
   const gpsSettings = { staleMinutes: Number(staleMins), unavailableMinutes: Number(unavailMins) };
@@ -235,6 +268,7 @@ async function listStaff(req, res) {
     user_uid: u.user_uid,
     role_code: u.role_code,
     role_display_name: roleMap.get(u.role_code) || u.role_code,
+    assigned_city: u.assigned_city || null,
     name: u.name,
     email: u.email,
     mobile: u.mobile,
@@ -247,10 +281,14 @@ async function listStaff(req, res) {
 }
 
 async function createStaff(req, res) {
-  const { name, email, mobile, password, role_code, two_factor_enabled = false } = req.body || {};
-  const allowedRoles = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'];
+  const { name, email, mobile, password, role_code, assigned_city = null, two_factor_enabled = false } = req.body || {};
+  const allowedRoles = ['SUPER_ADMIN', 'CITY_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'];
   if (!name || (!email && !mobile) || !password || !allowedRoles.includes(role_code)) {
     throw new AppError(400, 'name, email or mobile, password, and valid admin role_code are required');
+  }
+  const cleanCity = assigned_city ? String(assigned_city).trim() : null;
+  if (role_code === 'CITY_ADMIN' && !cleanCity) {
+    throw new AppError(400, 'assigned_city is required for CITY_ADMIN role');
   }
 
   const userUid = await nextCode('users', 'USR', 4);
@@ -262,6 +300,7 @@ async function createStaff(req, res) {
       user_uid: userUid,
       portal: 'ADMIN',
       role_code,
+      assigned_city: role_code === 'SUPER_ADMIN' ? null : cleanCity,
       name: name.trim(),
       email: email || null,
       mobile: mobile || null,
@@ -281,6 +320,7 @@ async function createStaff(req, res) {
     user_uid: createdDoc.user_uid,
     portal: createdDoc.portal,
     role_code: createdDoc.role_code,
+    assigned_city: createdDoc.assigned_city || null,
     name: createdDoc.name,
     email: createdDoc.email,
     mobile: createdDoc.mobile,
@@ -303,16 +343,22 @@ async function createStaff(req, res) {
 async function updateStaff(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Staff user not found');
-  const { role_code, status, two_factor_enabled, password } = req.body || {};
+  const { role_code, assigned_city, status, two_factor_enabled, password } = req.body || {};
   const existing = await User.findOne({ _id: id, portal: 'ADMIN' });
   if (!existing) throw new AppError(404, 'Staff user not found');
 
-  const before = { role_code: existing.role_code, status: existing.status, two_factor_enabled: existing.two_factor_enabled };
+  const before = { role_code: existing.role_code, assigned_city: existing.assigned_city || null, status: existing.status, two_factor_enabled: existing.two_factor_enabled };
   if (role_code) {
-    if (!['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'].includes(role_code)) {
+    if (!['SUPER_ADMIN', 'CITY_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'].includes(role_code)) {
       throw new AppError(400, 'Invalid admin role_code');
     }
     existing.role_code = role_code;
+  }
+  if (assigned_city !== undefined) {
+    existing.assigned_city = existing.role_code === 'SUPER_ADMIN' ? null : (assigned_city ? String(assigned_city).trim() : null);
+  }
+  if (existing.role_code === 'CITY_ADMIN' && !existing.assigned_city) {
+    throw new AppError(400, 'assigned_city is required for CITY_ADMIN role');
   }
   if (status) existing.status = status;
   if (two_factor_enabled !== undefined) existing.two_factor_enabled = Boolean(two_factor_enabled);
@@ -323,6 +369,7 @@ async function updateStaff(req, res) {
     id: String(existing._id),
     user_uid: existing.user_uid,
     role_code: existing.role_code,
+    assigned_city: existing.assigned_city || null,
     name: existing.name,
     email: existing.email,
     mobile: existing.mobile,
@@ -720,9 +767,11 @@ async function updateClientUser(req, res) {
 // --- CAMPAIGN & CREATIVE MANAGEMENT (3.3) ---
 async function listCampaigns(req, res) {
   const { client_id, city, status, search } = req.query;
+  const cityScope = getAdminCityScope(req);
   const query = {};
   if (client_id && isValidObjectId(client_id)) query.client_id = client_id;
-  if (city) query.city = new RegExp(`^${String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  else if (city) query.city = buildExactCityRegex(city);
   if (status) query.status = status;
 
   const [campaigns, assignments, creatives] = await Promise.all([
@@ -782,6 +831,7 @@ async function createCampaign(req, res) {
   if (!client_id || !name || !city || !start_date || !end_date) {
     throw new AppError(400, 'client_id, name, city, start_date, and end_date are required');
   }
+  assertCityAccess(req, city, 'campaign');
   if (!isValidObjectId(client_id)) throw new AppError(404, 'Client not found');
 
   const client = await Client.findById(client_id).lean();
@@ -851,6 +901,7 @@ async function getCampaignDetail(req, res) {
   if (!isValidObjectId(id)) throw new AppError(404, 'Campaign not found');
   const campaign = await Campaign.findById(id).populate('client_id', 'company_name client_code').lean();
   if (!campaign) throw new AppError(404, 'Campaign not found');
+  assertCityAccess(req, campaign.city, 'campaign');
 
   const [creatives, asnDocs, staleMins, unavailMins] = await Promise.all([
     AdCreative.find({ campaign_id: id }).sort({ _id: -1 }).lean(),
@@ -900,9 +951,11 @@ async function updateCampaign(req, res) {
   if (!isValidObjectId(id)) throw new AppError(404, 'Campaign not found');
   const existing = await Campaign.findById(id);
   if (!existing) throw new AppError(404, 'Campaign not found');
+  assertCityAccess(req, existing.city, 'campaign');
 
   const before = serialize(existing);
   const b = req.body || {};
+  if (b.city !== undefined) assertCityAccess(req, b.city, 'campaign');
   const fields = ['name', 'objective', 'city', 'target_areas', 'start_date', 'end_date', 'status', 'target_vehicle_capacity', 'billing_model', 'client_billing_rate', 'campaign_budget', 'default_partner_daily_rate'];
   for (const f of fields) {
     if (b[f] !== undefined) existing[f] = b[f];
@@ -941,6 +994,7 @@ async function addCampaignCreative(req, res) {
   if (!title) throw new AppError(400, 'Creative title is required');
   const campaign = await Campaign.findById(id).lean();
   if (!campaign) throw new AppError(404, 'Campaign not found');
+  assertCityAccess(req, campaign.city, 'campaign');
 
   const crCode = await nextCode('ad_creatives', 'CR', 4);
   const artUrl = saveBase64Asset(artwork, 'creatives', crCode);
@@ -1014,11 +1068,13 @@ function sanitizePartnerForAdmin(p, includeSensitive, extra = {}) {
 
 async function listPartners(req, res) {
   const { approval_status, city, search } = req.query;
+  const cityScope = getAdminCityScope(req);
   const canViewPayoutDetails = req.user.role_code === 'SUPER_ADMIN' || req.user.permissions.includes('partners:payout_details');
 
   const query = {};
   if (approval_status) query.approval_status = approval_status;
-  if (city) query.city = new RegExp(`^${String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  else if (city) query.city = buildExactCityRegex(city);
   if (search) {
     const regex = new RegExp(String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     query.$or = [{ full_name: regex }, { partner_code: regex }, { mobile: regex }];
@@ -1064,6 +1120,7 @@ async function createPartnerByAdmin(req, res) {
   if (!full_name || !mobile || !city || !registration_number) {
     throw new AppError(400, 'full_name, mobile, city, and registration_number are required');
   }
+  assertCityAccess(req, city, 'partner');
 
   const cleanReg = String(registration_number).toUpperCase().replace(/\s+/g, '');
 
@@ -1152,6 +1209,7 @@ async function getPartnerDetail(req, res) {
 
   const p = await Partner.findById(id).lean();
   if (!p) throw new AppError(404, 'Partner not found');
+  assertCityAccess(req, p.city, 'partner');
 
   const [vehs, asns, earnings, payouts, tickets, staleMins, unavailMins] = await Promise.all([
     Vehicle.find({ partner_id: id }).lean(),
@@ -1204,6 +1262,7 @@ async function approveOrRejectPartner(req, res) {
 
   const existing = await Partner.findById(id);
   if (!existing) throw new AppError(404, 'Partner not found');
+  assertCityAccess(req, existing.city, 'partner');
   const oldStatus = existing.approval_status;
 
   await withTransaction(async (session) => {
@@ -1259,8 +1318,10 @@ async function approveOrRejectPartner(req, res) {
 async function listVehicles(req, res) {
   await expireOverdueAssignments().catch(() => {});
   const { city, approval_status, ad_state, gps_state, vehicle_category, search, eligible_only } = req.query;
+  const cityScope = getAdminCityScope(req);
   const query = {};
-  if (city) query.city = new RegExp(`^${String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  else if (city) query.city = buildExactCityRegex(city);
   if (approval_status) query.approval_status = approval_status;
   if (vehicle_category) query.vehicle_category = vehicle_category;
   if (eligible_only === 'true') query.approval_status = 'APPROVED';
@@ -1346,6 +1407,7 @@ async function updateVehicleApproval(req, res) {
   const { approval_status, status_reason, gps_interval_seconds, operating_zone } = req.body || {};
   const existing = await Vehicle.findById(id);
   if (!existing) throw new AppError(404, 'Vehicle not found');
+  assertCityAccess(req, existing.city, 'vehicle');
 
   if (approval_status && ['REJECTED', 'SUSPENDED'].includes(approval_status) && (!status_reason || !String(status_reason).trim())) {
     throw new AppError(400, 'Reason is required when rejecting or suspending a vehicle');
@@ -1378,6 +1440,7 @@ async function getVehicleGpsHistory(req, res) {
 
   const vehicle = await Vehicle.findById(id).populate('partner_id', 'full_name partner_code').lean();
   if (!vehicle) throw new AppError(404, 'Vehicle not found');
+  assertCityAccess(req, vehicle.city, 'vehicle');
 
   const query = { vehicle_id: id };
   if (start_date || end_date) {
@@ -1487,8 +1550,10 @@ async function updateAdSpace(req, res) {
 
 async function listCityPricing(req, res) {
   const { city, vehicle_category, status } = req.query;
+  const cityScope = getAdminCityScope(req);
   const query = {};
-  if (city) query.city_lower = String(city).trim().toLowerCase();
+  if (cityScope) query.city_lower = cityScope.toLowerCase();
+  else if (city) query.city_lower = String(city).trim().toLowerCase();
   if (vehicle_category) query.vehicle_category = vehicle_category;
   if (status) query.status = status;
 
@@ -1515,6 +1580,7 @@ async function upsertCityPricing(req, res) {
   if (!city || !vehicle_category || !ad_space) {
     throw new AppError(400, 'city, vehicle_category, and ad_space are required');
   }
+  assertCityAccess(req, city, 'pricing');
   if (!['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category)) {
     throw new AppError(400, 'vehicle_category must be E_RICKSHAW or TAXI_CAB');
   }
@@ -1582,6 +1648,7 @@ async function updateCityPricing(req, res) {
   if (!isValidObjectId(id)) throw new AppError(404, 'Pricing record not found');
   const doc = await CityAdPricing.findById(id);
   if (!doc) throw new AppError(404, 'Pricing record not found');
+  assertCityAccess(req, doc.city, 'pricing');
 
   const before = serialize(doc);
   const {
@@ -1617,12 +1684,14 @@ async function updateCityPricing(req, res) {
 
 async function calculateAssignmentPricing(req, res) {
   const { city, vehicle_category = 'E_RICKSHAW', spaces, start_date, end_date, package_type = 'DAILY', discount_percent } = req.query;
+  const cityScope = getAdminCityScope(req);
+  if (cityScope && city) assertCityAccess(req, city, 'pricing');
   const adSpaces = spaces
     ? String(spaces).split(',').map((s) => s.trim()).filter(Boolean)
     : [];
 
   const resolved = await resolvePricingForVehicle({
-    city: city || 'Lucknow',
+    city: cityScope || city || 'Lucknow',
     vehicleCategory: vehicle_category,
     adSpaces,
     packageType: package_type,
@@ -1649,12 +1718,14 @@ async function calculateAssignmentPricing(req, res) {
 async function listAssignments(req, res) {
   await expireOverdueAssignments().catch(() => {});
   const { campaign_id, client_id, vehicle_id, status, city, vehicle_category } = req.query;
+  const cityScope = getAdminCityScope(req);
   const query = {};
   if (campaign_id && isValidObjectId(campaign_id)) query.campaign_id = campaign_id;
   if (client_id && isValidObjectId(client_id)) query.client_id = client_id;
   if (vehicle_id && isValidObjectId(vehicle_id)) query.vehicle_id = vehicle_id;
   if (status) query.status = status;
-  if (city) query.city = new RegExp(`^${String(city).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  else if (city) query.city = buildExactCityRegex(city);
   if (vehicle_category) query.vehicle_category = vehicle_category;
 
   const [asns, allEarnings, staleMins, unavailMins] = await Promise.all([
@@ -1760,6 +1831,9 @@ async function createAssignments(req, res) {
 async function updateAssignmentSpaces(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Assignment not found');
+  const existing = await VehicleAdAssignment.findById(id).select('city').lean();
+  if (!existing) throw new AppError(404, 'Assignment not found');
+  assertCityAccess(req, existing.city, 'assignment');
   const { ad_spaces } = req.body || {};
   const assignment = await addSpacesToActiveAssignment({
     assignmentId: id,
@@ -1777,6 +1851,9 @@ async function expireOverdueAssignmentsHandler(req, res) {
 async function changeAssignmentState(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Assignment not found');
+  const existing = await VehicleAdAssignment.findById(id).select('city').lean();
+  if (!existing) throw new AppError(404, 'Assignment not found');
+  assertCityAccess(req, existing.city, 'assignment');
   const { action, reason, effective_at, replacement } = req.body || {};
   const result = await updateAssignmentStatus({
     assignmentId: id,
@@ -1808,6 +1885,7 @@ async function recordInstallationVerification(req, res) {
 
   const assignment = await VehicleAdAssignment.findById(id);
   if (!assignment) throw new AppError(404, 'Assignment not found');
+  assertCityAccess(req, assignment.city, 'assignment');
 
   const photoUrl = saveBase64Asset(photo, 'installations', `ASN-${assignment.assignment_code}`);
   const verDoc = await InstallationVerification.create({
@@ -1845,6 +1923,7 @@ async function getAssignmentHistory(req, res) {
   if (!isValidObjectId(id)) throw new AppError(404, 'Assignment not found');
   const assignment = await VehicleAdAssignment.findById(id).lean();
   if (!assignment) throw new AppError(404, 'Assignment not found');
+  assertCityAccess(req, assignment.city, 'assignment');
 
   const [statusHistory, verifications] = await Promise.all([
     AdStatusHistory.find({ assignment_id: id }).sort({ _id: 1 }).lean(),

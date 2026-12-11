@@ -45,6 +45,31 @@ const ROLE_DEFINITIONS = [
     ]
   },
   {
+    role_code: 'CITY_ADMIN',
+    portal: 'ADMIN',
+    display_name: 'City Admin',
+    description: 'Manages city-level operations, partners, vehicles, campaigns, city pricing, assignments, GPS tracking and support for an assigned city.',
+    permissions: [
+      'admin:overview',
+      'clients:read',
+      'clients:write',
+      'client_users:manage',
+      'campaigns:read',
+      'campaigns:write',
+      'creatives:write',
+      'partners:read',
+      'partners:approve',
+      'vehicles:read',
+      'vehicles:write',
+      'assignments:read',
+      'assignments:write',
+      'installations:write',
+      'gps:read',
+      'support:read',
+      'support:write'
+    ]
+  },
+  {
     role_code: 'OPERATIONS_ADMIN',
     portal: 'ADMIN',
     display_name: 'Operations Admin',

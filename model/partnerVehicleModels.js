@@ -38,6 +38,7 @@ const vehicleSchema = new mongoose.Schema({
   city: { type: String, required: true },
   operating_zone: { type: String, default: null },
   vehicle_photo_url: { type: String, default: null },
+  vehicle_photo_2_url: { type: String, default: null },
   rc_doc_url: { type: String, default: null },
   device_id: { type: String, default: null },
   gps_interval_seconds: { type: Number, default: 30 },

@@ -59,17 +59,23 @@ async function seedDatabase() {
 
   // 1. Admin Users
   const adminSpecs = [
-    ['USR-0001', 'SUPER_ADMIN', 'Vikram Aditya (Super Admin)', 'admin@evijayads.in', '9800000001', 'Admin@123'],
-    ['USR-0002', 'OPERATIONS_ADMIN', 'Priya Sharma (Ops Admin)', 'ops@evijayads.in', '9800000002', 'Ops@123'],
-    ['USR-0003', 'FINANCE_ADMIN', 'Rajesh Verma (Finance Admin)', 'finance@evijayads.in', '9800000003', 'Finance@123'],
-    ['USR-0004', 'SUPPORT_STAFF', 'Ankit Mishra (Support Staff)', 'support@evijayads.in', '9800000004', 'Support@123']
+    ['USR-0001', 'SUPER_ADMIN', 'Vikram Aditya (Super Admin)', 'admin@evijayads.in', '9800000001', 'Admin@123', null],
+    ['USR-0002', 'OPERATIONS_ADMIN', 'Priya Sharma (Ops Admin)', 'ops@evijayads.in', '9800000002', 'Ops@123', null],
+    ['USR-0003', 'FINANCE_ADMIN', 'Rajesh Verma (Finance Admin)', 'finance@evijayads.in', '9800000003', 'Finance@123', null],
+    ['USR-0004', 'SUPPORT_STAFF', 'Ankit Mishra (Support Staff)', 'support@evijayads.in', '9800000004', 'Support@123', null],
+    ['USR-0032', 'CITY_ADMIN', 'Aarav Singh (Lucknow City Admin)', 'city.lucknow@evijayads.in', '9800000005', 'City@123', 'Lucknow'],
+    ['USR-0033', 'CITY_ADMIN', 'Rohan Tiwari (Kanpur City Admin)', 'city.kanpur@evijayads.in', '9800000006', 'City@123', 'Kanpur'],
+    ['USR-0034', 'CITY_ADMIN', 'Kunal Kapoor (Delhi City Admin)', 'city.delhi@evijayads.in', '9800000007', 'City@123', 'Delhi'],
+    ['USR-0035', 'CITY_ADMIN', 'Siddharth Rao (Gurugram City Admin)', 'city.gurugram@evijayads.in', '9800000008', 'City@123', 'Gurugram'],
+    ['USR-0036', 'CITY_ADMIN', 'Vikas Chauhan (Noida City Admin)', 'city.noida@evijayads.in', '9800000009', 'City@123', 'Noida']
   ];
   const adminDocs = [];
-  for (const [uid, role, name, email, mobile, pass] of adminSpecs) {
+  for (const [uid, role, name, email, mobile, pass, assignedCity] of adminSpecs) {
     adminDocs.push(await User.create({
       user_uid: uid,
       portal: 'ADMIN',
       role_code: role,
+      assigned_city: assignedCity || null,
       name,
       email,
       mobile,
@@ -364,7 +370,7 @@ async function seedDatabase() {
 
   // Initialize sequence counters up to seeded totals before calling services
   await Counter.insertMany([
-    { _id: 'users', seq: 31 },
+    { _id: 'users', seq: 36 },
     { _id: 'clients', seq: 2 },
     { _id: 'campaigns', seq: 3 },
     { _id: 'ad_creatives', seq: 3 },
