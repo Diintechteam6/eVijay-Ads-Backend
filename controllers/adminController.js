@@ -2,7 +2,15 @@ const crypto = require('node:crypto');
 const { withTransaction } = require('../config/db');
 const { hashPassword, encryptText, decryptText, maskPayoutValue, maskVehicleRegistration } = require('../utils/crypto');
 const { nextCode, getSetting, isValidObjectId } = require('../utils/codes');
-const { computeGpsFreshness, detectRouteGaps, toIsoTimestamp } = require('../utils/gps');
+const {
+  computeGpsFreshness,
+  detectRouteGaps,
+  toIsoTimestamp,
+  computeRouteDistanceKm,
+  getTodayRangeIST,
+  computeDailyDistanceBreakdown,
+  computeTodayDistanceByVehicle
+} = require('../utils/gps');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog, createNotification } = require('../utils/audit');
 const {
@@ -1359,11 +1367,16 @@ async function listVehicles(req, res) {
 
   const gpsSettings = { staleMinutes: Number(staleMins), unavailableMinutes: Number(unavailMins) };
   const asnByVeh = new Map(activeAsn.map((a) => [String(a.vehicle_id), a]));
+  const todayStatsByVeh = await computeTodayDistanceByVehicle(
+    GpsLocationLog,
+    vehs.map((v) => v._id)
+  );
 
   let vehicles = [];
   for (const v of vehs) {
     const p = v.partner_id;
     const a = asnByVeh.get(String(v._id));
+    const dayStat = todayStatsByVeh.get(String(v._id)) || { today_distance_km: 0, today_gps_points: 0 };
 
     if (eligible_only === 'true' && (p?.approval_status !== 'APPROVED' || a)) {
       continue;
@@ -1396,6 +1409,8 @@ async function listVehicles(req, res) {
       active_client_id: a?.client_id ? String(a.client_id._id) : null,
       active_client_name: a?.client_id?.company_name || null,
       gps_freshness: gpsFreshness,
+      today_distance_km: dayStat.today_distance_km,
+      today_gps_points: dayStat.today_gps_points,
       facts: {
         gps_status: gpsFreshness.status,
         vehicle_moving: gpsFreshness.is_live ? (isMoving ? 'MOVING' : 'STATIONARY') : 'UNKNOWN',
@@ -1457,26 +1472,39 @@ async function updateVehicleApproval(req, res) {
 async function getVehicleGpsHistory(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Vehicle not found');
-  const { start_date, end_date, limit = 500 } = req.query;
+  const { start_date, end_date, date, limit = 500 } = req.query;
 
   const vehicle = await Vehicle.findById(id).populate('partner_id', 'full_name partner_code').lean();
   if (!vehicle) throw new AppError(404, 'Vehicle not found');
   assertCityAccess(req, vehicle.city, 'vehicle');
 
   const query = { vehicle_id: id };
-  if (start_date || end_date) {
+  if (date) {
+    query.recorded_at = {
+      $gte: new Date(`${date}T00:00:00.000+05:30`),
+      $lte: new Date(`${date}T23:59:59.999+05:30`)
+    };
+  } else if (start_date || end_date) {
     query.recorded_at = {};
-    if (start_date) query.recorded_at.$gte = new Date(`${start_date}T00:00:00.000Z`);
-    if (end_date) query.recorded_at.$lte = new Date(`${end_date}T23:59:59.999Z`);
+    if (start_date) query.recorded_at.$gte = new Date(`${start_date}T00:00:00.000+05:30`);
+    if (end_date) query.recorded_at.$lte = new Date(`${end_date}T23:59:59.999+05:30`);
   }
 
-  const rawPoints = await GpsLocationLog.find(query).sort({ recorded_at: 1 }).limit(Number(limit)).lean();
+  const [rawPoints, todayMap, gapThreshold] = await Promise.all([
+    GpsLocationLog.find(query).sort({ recorded_at: 1 }).limit(Number(limit)).lean(),
+    computeTodayDistanceByVehicle(GpsLocationLog, [id]),
+    getSetting('gps_gap_minutes', 15)
+  ]);
+
   const points = rawPoints.map((pt) => ({
     ...serialize(pt),
     recorded_at: toIsoTimestamp(pt.recorded_at)
   }));
-  const gapThreshold = Number(await getSetting('gps_gap_minutes', 15));
-  const gaps = detectRouteGaps(points, gapThreshold);
+  const gaps = detectRouteGaps(points, Number(gapThreshold));
+  const routeDistanceKm = computeRouteDistanceKm(points);
+  const dailyBreakdown = computeDailyDistanceBreakdown(points);
+  const todayStats = todayMap.get(String(id)) || { today_distance_km: 0, today_gps_points: 0 };
+  const todayInfo = getTodayRangeIST();
 
   res.json({
     vehicle: {
@@ -1488,10 +1516,17 @@ async function getVehicleGpsHistory(req, res) {
       last_gps_lat: vehicle.last_gps_lat,
       last_gps_lng: vehicle.last_gps_lng,
       last_gps_at: vehicle.last_gps_at,
+      today_distance_km: todayStats.today_distance_km,
+      today_gps_points: todayStats.today_gps_points,
       gps_freshness: await computeGpsFreshness(vehicle.last_gps_at)
     },
     points,
-    gaps
+    gaps,
+    route_distance_km: routeDistanceKm,
+    today_distance_km: todayStats.today_distance_km,
+    today_gps_points: todayStats.today_gps_points,
+    today_date: todayInfo.dateKey,
+    daily_breakdown: dailyBreakdown
   });
 }
 

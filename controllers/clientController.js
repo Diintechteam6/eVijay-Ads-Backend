@@ -1,5 +1,12 @@
 const { nextCode, getSetting, isValidObjectId } = require('../utils/codes');
-const { computeGpsFreshness, detectRouteGaps, applyClientGpsPolicy, toIsoTimestamp } = require('../utils/gps');
+const {
+  computeGpsFreshness,
+  detectRouteGaps,
+  applyClientGpsPolicy,
+  toIsoTimestamp,
+  computeRouteDistanceKm,
+  computeTodayDistanceByVehicle
+} = require('../utils/gps');
 const { writeAuditLog } = require('../utils/audit');
 const { saveBase64Asset } = require('../utils/uploads');
 const { AppError } = require('../middleware/error');
@@ -115,6 +122,12 @@ async function listClientCampaignsAndVehicles(req, res) {
 
   const detailLevel = clientRow ? clientRow.gps_detail_level : 'AREA_ONLY';
   const gpsSettings = { staleMinutes: Number(staleMins), unavailableMinutes: Number(unavailMins) };
+  const todayMap = detailLevel === 'DISABLED'
+    ? new Map()
+    : await computeTodayDistanceByVehicle(
+        GpsLocationLog,
+        allAsn.map((a) => a.vehicle_id?._id)
+      );
 
   const daysByAsn = new Map();
   for (const e of allAccruals) {
@@ -145,6 +158,8 @@ async function listClientCampaignsAndVehicles(req, res) {
         };
       }
 
+      const todayDist = todayMap.get(String(v?._id))?.today_distance_km ?? 0;
+
       return {
         assignment_id: String(row._id),
         assignment_code: row.assignment_code,
@@ -169,6 +184,7 @@ async function listClientCampaignsAndVehicles(req, res) {
         creative_artwork_url: row.creative_id?.artwork_url,
         last_gps_at: gpsFreshness.last_gps_at,
         gps_freshness: gpsFreshness,
+        today_distance_km: todayDist,
         latest_location: latestLocation
       };
     }));
@@ -250,6 +266,11 @@ async function getClientVehicleDetail(req, res) {
 
   const routePoints = rawPoints.map((pt) => applyClientGpsPolicy(pt, detailLevel)).filter(Boolean);
   const gaps = detectRouteGaps(rawPoints, Number(gapThresholdStr));
+  const routeDistanceKm = detailLevel === 'DISABLED' ? 0 : computeRouteDistanceKm(rawPoints);
+  const todayMap = detailLevel === 'DISABLED' || !assignment.vehicle_id?._id
+    ? new Map()
+    : await computeTodayDistanceByVehicle(GpsLocationLog, [assignment.vehicle_id._id]);
+  const todayDistanceKm = todayMap.get(String(assignment.vehicle_id?._id))?.today_distance_km ?? 0;
   const v = assignment.vehicle_id;
   const gpsFreshness = await computeGpsFreshness(v?.last_gps_at);
 
@@ -290,6 +311,8 @@ async function getClientVehicleDetail(req, res) {
       physical_cover_status: v?.physical_cover_status,
       stop_reason: assignment.stop_reason,
       gps_freshness: gpsFreshness,
+      today_distance_km: todayDistanceKm,
+      route_distance_km: routeDistanceKm,
       latest_location: latestLocation
     },
     gps_policy: {
