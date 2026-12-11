@@ -530,10 +530,66 @@ async function listAuditLogs(req, res) {
   res.json({ audit_logs: logs.map(serialize) });
 }
 
+async function deleteTicket(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Ticket not found');
+  const ticket = await SupportTicket.findById(id);
+  if (!ticket) throw new AppError(404, 'Ticket not found');
+  await SupportTicket.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_TICKET_DELETED',
+    entityType: 'support_ticket',
+    entityId: id,
+    before: serialize(ticket)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteWithdrawal(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Withdrawal request not found');
+  const w = await WithdrawalRequest.findById(id);
+  if (!w) throw new AppError(404, 'Withdrawal request not found');
+  if (['APPROVED', 'PAID'].includes(w.status)) {
+    throw new AppError(409, 'Cannot delete approved or paid withdrawal records');
+  }
+  await WithdrawalRequest.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_WITHDRAWAL_DELETED',
+    entityType: 'withdrawal_request',
+    entityId: id,
+    before: serialize(w)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteInvoice(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Invoice not found');
+  const inv = await ClientInvoice.findById(id);
+  if (!inv) throw new AppError(404, 'Invoice not found');
+  if (Number(inv.paid_amount || 0) > 0) {
+    throw new AppError(409, 'Cannot delete an invoice that already has recorded payments');
+  }
+  await ClientInvoice.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_INVOICE_DELETED',
+    entityType: 'client_invoice',
+    entityId: id,
+    clientId: inv.client_id,
+    before: serialize(inv)
+  });
+  res.json({ deleted: true, id });
+}
+
 module.exports = {
   listTickets,
   createTicket,
   updateTicket,
+  deleteTicket,
   listPartnerEarnings,
   syncAllActiveEarnings,
   adjustEarning,
@@ -541,8 +597,10 @@ module.exports = {
   processPayout,
   listWithdrawals,
   updateWithdrawalStatus,
+  deleteWithdrawal,
   listInvoices,
   createInvoice,
   recordInvoicePayment,
+  deleteInvoice,
   listAuditLogs
 };

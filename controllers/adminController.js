@@ -1958,6 +1958,217 @@ async function getAssignmentHistory(req, res) {
   });
 }
 
+async function deleteStaff(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Staff user not found');
+  if (String(req.user._id) === String(id)) {
+    throw new AppError(400, 'You cannot delete your own logged-in admin account');
+  }
+  const user = await User.findOne({ _id: id, portal: 'ADMIN' });
+  if (!user) throw new AppError(404, 'Staff user not found');
+  if (user.role_code === 'SUPER_ADMIN') {
+    const superCount = await User.countDocuments({ portal: 'ADMIN', role_code: 'SUPER_ADMIN' });
+    if (superCount <= 1) throw new AppError(400, 'Cannot delete the last Super Admin account');
+  }
+  await User.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_STAFF_DELETED',
+    entityType: 'user',
+    entityId: id,
+    before: serialize(user)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteClient(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Client not found');
+  const client = await Client.findById(id);
+  if (!client) throw new AppError(404, 'Client not found');
+
+  const activeAds = await VehicleAdAssignment.countDocuments({
+    client_id: id,
+    status: { $in: ['ACTIVE', 'PAUSED'] }
+  });
+  if (activeAds > 0) {
+    throw new AppError(409, 'Stop or complete active vehicle ad assignments for this client before deleting');
+  }
+
+  const clientUsers = await ClientUser.find({ client_id: id }).lean();
+  const userIds = clientUsers.map((cu) => cu.user_id).filter(Boolean);
+  await Promise.all([
+    ClientUser.deleteMany({ client_id: id }),
+    userIds.length > 0 ? User.deleteMany({ _id: { $in: userIds }, portal: 'CLIENT' }) : Promise.resolve(),
+    AdCreative.deleteMany({ client_id: id }),
+    Campaign.deleteMany({ client_id: id }),
+    SupportTicket.deleteMany({ client_id: id }),
+    Client.deleteOne({ _id: id })
+  ]);
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_CLIENT_DELETED',
+    entityType: 'client',
+    entityId: id,
+    clientId: id,
+    before: serialize(client)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteCampaign(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Campaign not found');
+  const campaign = await Campaign.findById(id);
+  if (!campaign) throw new AppError(404, 'Campaign not found');
+  assertCityAccess(req, campaign.city, 'campaign');
+
+  const activeAds = await VehicleAdAssignment.countDocuments({
+    campaign_id: id,
+    status: { $in: ['ACTIVE', 'PAUSED'] }
+  });
+  if (activeAds > 0) {
+    throw new AppError(409, 'Stop active vehicle assignments in this campaign before deleting');
+  }
+
+  await Promise.all([
+    AdCreative.deleteMany({ campaign_id: id }),
+    VehicleAdAssignment.deleteMany({ campaign_id: id }),
+    Campaign.deleteOne({ _id: id })
+  ]);
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_CAMPAIGN_DELETED',
+    entityType: 'campaign',
+    entityId: id,
+    clientId: campaign.client_id,
+    before: serialize(campaign)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteAdSpace(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Ad space not found');
+  const space = await AdSpaceCatalog.findById(id);
+  if (!space) throw new AppError(404, 'Ad space not found');
+  await AdSpaceCatalog.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_AD_SPACE_DELETED',
+    entityType: 'ad_space',
+    entityId: id,
+    before: serialize(space)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteCityPricing(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'City pricing rule not found');
+  const row = await CityAdPricing.findById(id);
+  if (!row) throw new AppError(404, 'City pricing rule not found');
+  assertCityAccess(req, row.city, 'pricing rule');
+  await CityAdPricing.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_PRICING_DELETED',
+    entityType: 'city_ad_pricing',
+    entityId: id,
+    before: serialize(row)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deletePartner(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Partner not found');
+  const partner = await Partner.findById(id);
+  if (!partner) throw new AppError(404, 'Partner not found');
+  assertCityAccess(req, partner.city, 'partner');
+
+  const activeAds = await VehicleAdAssignment.countDocuments({
+    partner_id: id,
+    status: { $in: ['ACTIVE', 'PAUSED'] }
+  });
+  if (activeAds > 0) {
+    throw new AppError(409, 'Stop active vehicle ads for this partner before deleting');
+  }
+
+  await Promise.all([
+    Vehicle.deleteMany({ partner_id: id }),
+    SupportTicket.deleteMany({ partner_id: id }),
+    partner.user_id ? User.deleteOne({ _id: partner.user_id, portal: 'PARTNER' }) : Promise.resolve(),
+    Partner.deleteOne({ _id: id })
+  ]);
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_PARTNER_DELETED',
+    entityType: 'partner',
+    entityId: id,
+    before: serialize(partner)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteVehicle(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Vehicle not found');
+  const vehicle = await Vehicle.findById(id);
+  if (!vehicle) throw new AppError(404, 'Vehicle not found');
+  assertCityAccess(req, vehicle.city, 'vehicle');
+
+  const activeAds = await VehicleAdAssignment.countDocuments({
+    vehicle_id: id,
+    status: { $in: ['ACTIVE', 'PAUSED'] }
+  });
+  if (activeAds > 0) {
+    throw new AppError(409, 'Stop active advertisement on this vehicle before deleting');
+  }
+
+  await Vehicle.deleteOne({ _id: id });
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_VEHICLE_DELETED',
+    entityType: 'vehicle',
+    entityId: id,
+    before: serialize(vehicle)
+  });
+  res.json({ deleted: true, id });
+}
+
+async function deleteAssignment(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Assignment not found');
+  const assignment = await VehicleAdAssignment.findById(id);
+  if (!assignment) throw new AppError(404, 'Assignment not found');
+  assertCityAccess(req, assignment.city, 'assignment');
+
+  if (['ACTIVE', 'PAUSED'].includes(assignment.status)) {
+    throw new AppError(409, 'Stop or complete active/paused assignment before deleting');
+  }
+
+  await Promise.all([
+    AdStatusHistory.deleteMany({ assignment_id: id }),
+    InstallationVerification.deleteMany({ assignment_id: id }),
+    Vehicle.updateMany({ active_assignment_id: id }, { $set: { active_assignment_id: null } }),
+    VehicleAdAssignment.deleteOne({ _id: id })
+  ]);
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_ASSIGNMENT_DELETED',
+    entityType: 'assignment',
+    entityId: id,
+    clientId: assignment.client_id,
+    before: serialize(assignment)
+  });
+  res.json({ deleted: true, id });
+}
+
 module.exports = {
   getOverview,
   listStaff,
@@ -1996,5 +2207,13 @@ module.exports = {
   expireOverdueAssignmentsHandler,
   changeAssignmentState,
   recordInstallationVerification,
-  getAssignmentHistory
+  getAssignmentHistory,
+  deleteStaff,
+  deleteClient,
+  deleteCampaign,
+  deleteAdSpace,
+  deleteCityPricing,
+  deletePartner,
+  deleteVehicle,
+  deleteAssignment
 };
