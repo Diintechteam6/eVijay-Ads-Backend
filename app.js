@@ -6,7 +6,9 @@ const adminRoutes = require('./routes/adminRoutes');
 const clientRoutes = require('./routes/clientRoutes');
 const partnerRoutes = require('./routes/partnerRoutes');
 const fileRoutes = require('./routes/fileRoutes');
+const uploadRoutes = require('./routes/uploadRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
+const { isR2Configured } = require('./utils/r2');
 const { notFoundHandler, errorHandler } = require('./middleware/error');
 
 function createApp() {
@@ -32,6 +34,7 @@ function createApp() {
       tagline: 'Every Ride, A Moving Advertisement.',
       database: dbState,
       engine: 'MongoDB (Mongoose)',
+      storage: isR2Configured() ? 'Cloudflare R2' : 'Local Disk (R2 env pending)',
       timestamp: new Date().toISOString()
     });
   });
@@ -40,6 +43,7 @@ function createApp() {
   app.use('/api/admin', adminRoutes);
   app.use('/api/client', clientRoutes);
   app.use('/api/partner', partnerRoutes);
+  app.use('/api/upload', uploadRoutes);
   app.use('/api/files', fileRoutes);
   app.use('/api/notifications', notificationRoutes);
 

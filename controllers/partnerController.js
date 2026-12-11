@@ -345,7 +345,7 @@ async function updatePartnerProfile(req, res) {
   const existing = await Partner.findById(partnerId);
   if (!existing) throw new AppError(404, 'Partner profile not found');
 
-  if (driver_photo) existing.driver_photo_url = saveBase64Asset(driver_photo, 'partners', existing.partner_code);
+  if (driver_photo) existing.driver_photo_url = await saveBase64Asset(driver_photo, 'partners', existing.partner_code);
   if (alternate_mobile !== undefined) existing.alternate_mobile = alternate_mobile;
   if (operating_zone !== undefined) existing.operating_zone = operating_zone;
 
@@ -575,7 +575,7 @@ async function createMarketplaceListing(req, res) {
 
   const listingCode = await nextCode('marketplace_listings', 'MKT', 4);
   const savedPhotos = Array.isArray(photos)
-    ? photos.slice(0, 5).map((p) => saveBase64Asset(p, 'vehicles', listingCode)).filter(Boolean)
+    ? (await Promise.all(photos.slice(0, 5).map((p, idx) => saveBase64Asset(p, 'vehicles', `${listingCode}-${idx + 1}`)))).filter(Boolean)
     : [];
 
   const doc = await MarketplaceListing.create({

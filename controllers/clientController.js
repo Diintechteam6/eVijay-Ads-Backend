@@ -548,7 +548,7 @@ async function updateClientProfile(req, res) {
   if (mobile !== undefined) user.mobile = String(mobile || '').trim() || null;
 
   if (avatar_photo) {
-    user.avatar_url = saveBase64Asset(avatar_photo, 'clients', client.client_code || 'client');
+    user.avatar_url = await saveBase64Asset(avatar_photo, 'clients', client.client_code || 'client');
   }
 
   if (typeof brand_name === 'string' && brand_name.trim()) client.brand_name = brand_name.trim();

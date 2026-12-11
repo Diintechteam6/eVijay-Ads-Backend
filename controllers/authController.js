@@ -664,8 +664,10 @@ async function partnerRegister(req, res) {
     }], session ? { session } : {});
 
     const partnerCode = await nextCode('partners', 'PT', 4, session);
-    const driverPhotoUrl = saveBase64Asset(driver_photo, 'partners', partnerCode);
-    const identityDocUrl = saveBase64Asset(identity_doc_photo, 'documents', `${partnerCode}-id`);
+    const [driverPhotoUrl, identityDocUrl] = await Promise.all([
+      saveBase64Asset(driver_photo, 'partners', partnerCode),
+      saveBase64Asset(identity_doc_photo, 'documents', `${partnerCode}-id`)
+    ]);
     const maskedPayout = maskPayoutValue(payout_method, upi_id, bank_account_number);
 
     const [partnerDoc] = await Partner.create([{
@@ -692,9 +694,11 @@ async function partnerRegister(req, res) {
     }], session ? { session } : {});
 
     const vehicleCode = await nextCode('vehicles', 'VH', 4, session);
-    const vehiclePhotoUrl = saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode);
-    const vehiclePhoto2Url = vehicle_photo_2 ? saveBase64Asset(vehicle_photo_2, 'vehicles', `${vehicleCode}-2`) : null;
-    const rcDocUrl = saveBase64Asset(rc_doc_photo, 'documents', `${vehicleCode}-rc`);
+    const [vehiclePhotoUrl, vehiclePhoto2Url, rcDocUrl] = await Promise.all([
+      saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode),
+      vehicle_photo_2 ? saveBase64Asset(vehicle_photo_2, 'vehicles', `${vehicleCode}-2`) : Promise.resolve(null),
+      saveBase64Asset(rc_doc_photo, 'documents', `${vehicleCode}-rc`)
+    ]);
     const maskedId = `${vehicleCode} (${maskVehicleRegistration(cleanReg)})`;
 
     const validCategory = ['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category) ? vehicle_category : 'E_RICKSHAW';

@@ -22,5 +22,11 @@ module.exports = {
   GPS_RETENTION_DAYS: Number(process.env.GPS_RETENTION_DAYS || 180),
   SUPPORT_PHONE: process.env.SUPPORT_PHONE || '+91-9876543210',
   CORS_ORIGIN: process.env.CORS_ORIGIN || '*',
-  GOOGLE_CLIENT_ID: (process.env.GOOGLE_CLIENT_ID || '').trim()
+  GOOGLE_CLIENT_ID: (process.env.GOOGLE_CLIENT_ID || '').trim(),
+  R2_ACCOUNT_ID: (process.env.R2_ACCOUNT_ID || '').trim(),
+  R2_ENDPOINT: (process.env.R2_ENDPOINT || '').trim(),
+  R2_ACCESS_KEY_ID: (process.env.R2_ACCESS_KEY_ID || '').trim(),
+  R2_SECRET_ACCESS_KEY: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
+  R2_BUCKET_NAME: (process.env.R2_BUCKET_NAME || '').trim(),
+  R2_PUBLIC_URL: (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '')
 };

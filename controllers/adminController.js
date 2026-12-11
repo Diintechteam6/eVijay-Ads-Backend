@@ -484,7 +484,7 @@ async function createClient(req, res) {
 
   const result = await withTransaction(async (session) => {
     const clientCode = await nextCode('clients', 'CL', 4, session);
-    const logoUrl = saveBase64Asset(logo, 'logos', clientCode);
+    const logoUrl = await saveBase64Asset(logo, 'logos', clientCode);
 
     const [clientDoc] = await Client.create([{
       client_code: clientCode,
@@ -617,7 +617,7 @@ async function updateClient(req, res) {
 
   const before = serialize(existing);
   const body = req.body || {};
-  if (body.logo) existing.logo_url = saveBase64Asset(body.logo, 'logos', existing.client_code);
+  if (body.logo) existing.logo_url = await saveBase64Asset(body.logo, 'logos', existing.client_code);
   if (body.company_name !== undefined) existing.company_name = body.company_name;
   if (body.brand_name !== undefined) existing.brand_name = body.brand_name;
   if (body.contact_person !== undefined) existing.contact_person = body.contact_person;
@@ -868,7 +868,7 @@ async function createCampaign(req, res) {
     let creative = null;
     if (initial_creative && initial_creative.title) {
       const crCode = await nextCode('ad_creatives', 'CR', 4, session);
-      const artUrl = saveBase64Asset(initial_creative.artwork, 'creatives', crCode);
+      const artUrl = await saveBase64Asset(initial_creative.artwork, 'creatives', crCode);
       const [crDoc] = await AdCreative.create([{
         creative_code: crCode,
         campaign_id: campDoc._id,
@@ -1005,7 +1005,7 @@ async function addCampaignCreative(req, res) {
   assertCityAccess(req, campaign.city, 'campaign');
 
   const crCode = await nextCode('ad_creatives', 'CR', 4);
-  const artUrl = saveBase64Asset(artwork, 'creatives', crCode);
+  const artUrl = await saveBase64Asset(artwork, 'creatives', crCode);
 
   const crDoc = await AdCreative.create({
     creative_code: crCode,
@@ -1160,7 +1160,7 @@ async function createPartnerByAdmin(req, res) {
     }], session ? { session } : {});
 
     const partnerCode = await nextCode('partners', 'PT', 4, session);
-    const driverPhotoUrl = saveBase64Asset(driver_photo, 'partners', partnerCode);
+    const driverPhotoUrl = await saveBase64Asset(driver_photo, 'partners', partnerCode);
     const maskedPayout = maskPayoutValue(payout_method, upi_id, bank_account_number);
 
     const [pDoc] = await Partner.create([{
@@ -1185,7 +1185,7 @@ async function createPartnerByAdmin(req, res) {
     }], session ? { session } : {});
 
     const vehicleCode = await nextCode('vehicles', 'VH', 4, session);
-    const vehiclePhotoUrl = saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode);
+    const vehiclePhotoUrl = await saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode);
     const validCategory = ['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category) ? vehicle_category : 'E_RICKSHAW';
     const [vDoc] = await Vehicle.create([{
       vehicle_code: vehicleCode,
@@ -1943,7 +1943,7 @@ async function recordInstallationVerification(req, res) {
   if (!assignment) throw new AppError(404, 'Assignment not found');
   assertCityAccess(req, assignment.city, 'assignment');
 
-  const photoUrl = saveBase64Asset(photo, 'installations', `ASN-${assignment.assignment_code}`);
+  const photoUrl = await saveBase64Asset(photo, 'installations', `ASN-${assignment.assignment_code}`);
   const verDoc = await InstallationVerification.create({
     assignment_id: assignment._id,
     vehicle_id: assignment.vehicle_id,
