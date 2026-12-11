@@ -1080,17 +1080,25 @@ async function listPartners(req, res) {
     query.$or = [{ full_name: regex }, { partner_code: regex }, { mobile: regex }];
   }
 
-  const [partners, vehicles] = await Promise.all([
+  const [partners, vehicles, allTickets] = await Promise.all([
     Partner.find(query).sort({ _id: -1 }).lean(),
-    Vehicle.find().select('partner_id vehicle_code registration_number').lean()
+    Vehicle.find().select('partner_id vehicle_code registration_number').lean(),
+    SupportTicket.find({ partner_id: { $ne: null } }).select('partner_id ticket_type status').lean()
   ]);
 
   const result = partners.map((p) => {
-    const pVehs = vehicles.filter((v) => String(v.partner_id) === String(p._id));
+    const pId = String(p._id);
+    const pVehs = vehicles.filter((v) => String(v.partner_id) === pId);
+    const pTickets = allTickets.filter((t) => String(t.partner_id) === pId);
+    const openTickets = pTickets.filter((t) => ['OPEN', 'IN_PROGRESS', 'SCHEDULED'].includes(t.status));
+    const openAdRequests = openTickets.filter((t) => t.ticket_type === 'AD_REQUEST');
     return sanitizePartnerForAdmin(p, canViewPayoutDetails, {
       vehicle_count: pVehs.length,
       primary_vehicle_code: pVehs[0]?.vehicle_code || null,
-      primary_registration: pVehs[0]?.registration_number || null
+      primary_registration: pVehs[0]?.registration_number || null,
+      total_tickets_count: pTickets.length,
+      open_tickets_count: openTickets.length,
+      open_ad_requests_count: openAdRequests.length
     });
   });
 
@@ -1221,7 +1229,11 @@ async function getPartnerDetail(req, res) {
       .lean(),
     PartnerEarning.find({ partner_id: id }).sort({ _id: -1 }).limit(100).lean(),
     PartnerPayout.find({ partner_id: id }).sort({ _id: -1 }).lean(),
-    SupportTicket.find({ partner_id: id }).sort({ _id: -1 }).lean(),
+    SupportTicket.find({ partner_id: id })
+      .populate('vehicle_id', 'vehicle_code registration_number')
+      .populate('assigned_to', 'name')
+      .sort({ _id: -1 })
+      .lean(),
     getSetting('gps_stale_minutes', 5),
     getSetting('gps_unavailable_minutes', 60)
   ]);
@@ -1239,13 +1251,22 @@ async function getPartnerDetail(req, res) {
     vehicle_code: a.vehicle_id?.vehicle_code
   }));
 
+  const enrichedTickets = tickets.map((t) => ({
+    ...serialize(t),
+    vehicle_id: t.vehicle_id ? String(t.vehicle_id._id || t.vehicle_id) : null,
+    vehicle_code: t.vehicle_id?.vehicle_code || null,
+    registration_number: t.vehicle_id?.registration_number || null,
+    assigned_to: t.assigned_to ? String(t.assigned_to._id || t.assigned_to) : null,
+    assigned_to_name: t.assigned_to?.name || null
+  }));
+
   res.json({
     partner: sanitizePartnerForAdmin(p, canViewPayoutDetails),
     vehicles,
     assignments,
     earnings: earnings.map(serialize),
     payouts: payouts.map(serialize),
-    tickets: tickets.map(serialize)
+    tickets: enrichedTickets
   });
 }
 
