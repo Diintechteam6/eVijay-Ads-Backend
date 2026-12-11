@@ -61,6 +61,8 @@ async function getClientHome(req, res) {
     .slice(0, 12)
     .map((h) => ({
       id: String(h._id),
+      assignment_id: h.assignment_id?._id ? String(h.assignment_id._id) : null,
+      campaign_id: h.assignment_id?.campaign_id?._id ? String(h.assignment_id.campaign_id._id) : null,
       old_status: h.old_status,
       new_status: h.new_status,
       reason: h.reason,
