@@ -77,6 +77,7 @@ async function buildUserResponse(userId) {
     portal: user.portal,
     role_code: user.role_code,
     role_display_name: role ? role.display_name : user.role_code,
+    assigned_city: user.assigned_city || null,
     name: user.name,
     email: user.email,
     mobile: user.mobile,
@@ -184,7 +185,7 @@ async function verifyOtpEntry(portal, identifier, purpose, code) {
 }
 
 async function adminLogin(req, res) {
-  const { identifier, email, mobile, password } = req.body || {};
+  const { identifier, email, mobile, password, login_panel } = req.body || {};
   const loginId = identifier || email || mobile;
   if (!loginId || !password) {
     throw new AppError(400, 'Email/mobile and password are required');
@@ -196,6 +197,13 @@ async function adminLogin(req, res) {
   }
   if (user.status !== 'ACTIVE') {
     throw new AppError(403, `Admin account is ${user.status.toLowerCase()}`);
+  }
+  const panelScope = String(login_panel || '').trim().toUpperCase();
+  if (panelScope === 'SUPER_ADMIN' && user.role_code !== 'SUPER_ADMIN') {
+    throw new AppError(403, 'Only Super Admin accounts can sign in at /superAdmin/login. Please use /admin/login.');
+  }
+  if (panelScope === 'CITY_ADMIN' && user.role_code === 'SUPER_ADMIN') {
+    throw new AppError(403, 'Super Admin accounts must sign in at /superAdmin/login.');
   }
 
   if (user.two_factor_enabled) {
@@ -356,7 +364,7 @@ async function googleLogin(req, res) {
 
     if (targetPortal === 'ADMIN') {
       if (user.role_code === 'SUPER_ADMIN') {
-        throw new AppError(403, 'Google Login is disabled for Super Admin accounts. Please use email and password on /superadmin/login.');
+        throw new AppError(403, 'Google Login is disabled for Super Admin accounts. Please use email and password on /superAdmin/login.');
       }
       if (user.status !== 'ACTIVE') {
         throw new AppError(403, `Admin account is ${user.status.toLowerCase()}`);
@@ -607,7 +615,7 @@ async function partnerRegister(req, res) {
     vehicle_model,
     driver_photo,
     vehicle_photo,
-    identity_doc_type,
+    vehicle_photo_2,    identity_doc_type,
     identity_doc_number,
     identity_doc_photo,
     rc_doc_photo,
@@ -623,6 +631,9 @@ async function partnerRegister(req, res) {
 
   if (!full_name || !mobile || !city || !registration_number) {
     throw new AppError(400, 'full_name, mobile, city, and registration_number are required');
+  }
+  if (password !== undefined && password !== null && String(password).length < 5) {
+    throw new AppError(400, 'Password must be at least 5 characters long');
   }
 
   const cleanReg = String(registration_number).toUpperCase().replace(/\s+/g, '');
@@ -682,6 +693,7 @@ async function partnerRegister(req, res) {
 
     const vehicleCode = await nextCode('vehicles', 'VH', 4, session);
     const vehiclePhotoUrl = saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode);
+    const vehiclePhoto2Url = vehicle_photo_2 ? saveBase64Asset(vehicle_photo_2, 'vehicles', `${vehicleCode}-2`) : null;
     const rcDocUrl = saveBase64Asset(rc_doc_photo, 'documents', `${vehicleCode}-rc`);
     const maskedId = `${vehicleCode} (${maskVehicleRegistration(cleanReg)})`;
 
@@ -696,6 +708,7 @@ async function partnerRegister(req, res) {
       city: city.trim(),
       operating_zone: operating_zone || null,
       vehicle_photo_url: vehiclePhotoUrl,
+      vehicle_photo_2_url: vehiclePhoto2Url,
       rc_doc_url: rcDocUrl,
       approval_status: 'PENDING'
     }], session ? { session } : {});

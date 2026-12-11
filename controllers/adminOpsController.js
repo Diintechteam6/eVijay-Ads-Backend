@@ -24,6 +24,9 @@ const {
 
 async function listTickets(req, res) {
   const { status, ticket_type, category, priority } = req.query;
+  const cityScope = req.user?.role_code !== 'SUPER_ADMIN' && req.user?.assigned_city
+    ? String(req.user.assigned_city).trim().toLowerCase()
+    : null;
   const query = {};
   if (status) query.status = status;
   if (ticket_type) query.ticket_type = ticket_type;
@@ -31,15 +34,22 @@ async function listTickets(req, res) {
   if (priority) query.priority = priority;
 
   const docs = await SupportTicket.find(query)
-    .populate('partner_id', 'partner_code full_name mobile')
-    .populate('vehicle_id', 'vehicle_code registration_number')
+    .populate('partner_id', 'partner_code full_name mobile city')
+    .populate('vehicle_id', 'vehicle_code registration_number city')
     .populate('client_id', 'company_name')
     .populate('assigned_to', 'name')
     .sort({ _id: -1 })
     .lean();
 
   const statusOrder = { OPEN: 1, IN_PROGRESS: 2, SCHEDULED: 3, RESOLVED: 4, CLOSED: 5 };
-  const tickets = docs
+  const scopedDocs = cityScope
+    ? docs.filter((t) => {
+        const ticketCity = t.vehicle_id?.city || t.partner_id?.city || '';
+        return String(ticketCity).trim().toLowerCase() === cityScope;
+      })
+    : docs;
+
+  const tickets = scopedDocs
     .map((t) => ({
       ...serialize(t),
       partner_id: t.partner_id ? String(t.partner_id._id) : null,
@@ -49,6 +59,7 @@ async function listTickets(req, res) {
       vehicle_id: t.vehicle_id ? String(t.vehicle_id._id) : null,
       vehicle_code: t.vehicle_id?.vehicle_code,
       registration_number: t.vehicle_id?.registration_number,
+      city: t.vehicle_id?.city || t.partner_id?.city || null,
       client_id: t.client_id ? String(t.client_id._id) : null,
       client_name: t.client_id?.company_name,
       assigned_to: t.assigned_to ? String(t.assigned_to._id) : null,
@@ -113,8 +124,19 @@ async function updateTicket(req, res) {
   if (!isValidObjectId(id)) throw new AppError(404, 'Support ticket not found');
   const { status, priority, assigned_to, call_notes, visit_scheduled_at, resolution_notes } = req.body || {};
 
-  const existing = await SupportTicket.findById(id);
+  const existing = await SupportTicket.findById(id)
+    .populate('partner_id', 'city')
+    .populate('vehicle_id', 'city');
   if (!existing) throw new AppError(404, 'Support ticket not found');
+  const cityScope = req.user?.role_code !== 'SUPER_ADMIN' && req.user?.assigned_city
+    ? String(req.user.assigned_city).trim()
+    : null;
+  if (cityScope) {
+    const ticketCity = existing.vehicle_id?.city || existing.partner_id?.city || '';
+    if (String(ticketCity).trim().toLowerCase() !== cityScope.toLowerCase()) {
+      throw new AppError(403, `City Admin access is restricted to ${cityScope}`);
+    }
+  }
   const before = serialize(existing);
 
   if (status) existing.status = status;

@@ -18,6 +18,7 @@ const userSchema = new mongoose.Schema({
   user_uid: { type: String, required: true, unique: true },
   portal: { type: String, enum: ['ADMIN', 'CLIENT', 'PARTNER'], required: true },
   role_code: { type: String, required: true },
+  assigned_city: { type: String, default: null },
   name: { type: String, required: true },
   email: { type: String, default: null },
   email_lower: { type: String, default: null },

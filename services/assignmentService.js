@@ -208,6 +208,13 @@ async function createAssignmentsBatch({
     if (!campaign) {
       throw new AppError(404, 'Campaign not found');
     }
+    const actorCityScope = actor?.role_code !== 'SUPER_ADMIN' && actor?.assigned_city ? String(actor.assigned_city).trim() : null;
+    if (actorCityScope && String(campaign.city || '').trim().toLowerCase() !== actorCityScope.toLowerCase()) {
+      throw new AppError(403, `City Admin access is restricted to ${actorCityScope} (campaign belongs to ${campaign.city})`);
+    }
+    if (actorCityScope && city && String(city).trim().toLowerCase() !== actorCityScope.toLowerCase()) {
+      throw new AppError(403, `City Admin access is restricted to ${actorCityScope}`);
+    }
     const client = await Client.findById(campaign.client_id).session(session || null);
     if (!client) {
       throw new AppError(404, 'Client not found');
@@ -262,6 +269,9 @@ async function createAssignmentsBatch({
       const partner = partnerMap.get(String(vehicle.partner_id));
       if (!partner || vehicle.approval_status !== 'APPROVED' || partner.approval_status !== 'APPROVED') {
         throw new AppError(400, `Vehicle ${vehicle.vehicle_code} (${vehicle.registration_number}) is not approved for assignments`);
+      }
+      if (actorCityScope && String(vehicle.city || '').trim().toLowerCase() !== actorCityScope.toLowerCase()) {
+        throw new AppError(403, `City Admin access is restricted to ${actorCityScope} (vehicle ${vehicle.vehicle_code} is in ${vehicle.city})`);
       }
 
       const vCategory = vehicle.vehicle_category || 'E_RICKSHAW';
