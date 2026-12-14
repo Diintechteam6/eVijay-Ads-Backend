@@ -24,6 +24,8 @@ router.get('/clients', requirePermission('clients:read'), adminController.listCl
 router.post('/clients', requirePermission('clients:write'), adminController.createClient);
 router.get('/clients/:id', requirePermission('clients:read'), adminController.getClientDetail);
 router.patch('/clients/:id', requirePermission('clients:write'), adminController.updateClient);
+router.post('/clients/:id/impersonate', requirePermission('clients:read'), adminController.impersonateClient);
+router.post('/clients/:id/credits', requirePermission('clients:write'), adminController.addClientCreditsByAdmin);
 router.delete('/clients/:id', requirePermission('clients:write'), adminController.deleteClient);
 router.post('/clients/:id/users', requirePermission('client_users:manage'), adminController.createClientUser);
 router.patch('/clients/:clientId/users/:userId', requirePermission('client_users:manage'), adminController.updateClientUser);

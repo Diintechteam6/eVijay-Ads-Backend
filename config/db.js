@@ -70,6 +70,27 @@ const ROLE_DEFINITIONS = [
     ]
   },
   {
+    role_code: 'AREA_MANAGER',
+    portal: 'ADMIN',
+    display_name: 'Area Manager',
+    description: 'Manages area-level fleet onboarding, vehicle verification, ad assignments, GPS monitoring and support for an assigned city/area.',
+    permissions: [
+      'admin:overview',
+      'clients:read',
+      'campaigns:read',
+      'partners:read',
+      'partners:approve',
+      'vehicles:read',
+      'vehicles:write',
+      'assignments:read',
+      'assignments:write',
+      'installations:write',
+      'gps:read',
+      'support:read',
+      'support:write'
+    ]
+  },
+  {
     role_code: 'OPERATIONS_ADMIN',
     portal: 'ADMIN',
     display_name: 'Operations Admin',
@@ -242,7 +263,7 @@ async function ensureRolesAndSettings() {
   // Seed default city-wise pricing for key cities only if city_ad_pricing is empty
   const existingPricingCount = await CityAdPricing.countDocuments();
   if (existingPricingCount === 0) {
-    const defaultCities = ['Lucknow', 'Kanpur', 'Delhi', 'Gurugram'];
+    const defaultCities = ['Muzaffarpur', 'Lucknow', 'Kanpur', 'Delhi', 'Gurugram', 'Varanasi', 'Muzaffarnagar'];
     let seq = 0;
     const rows = [];
     for (const city of defaultCities) {

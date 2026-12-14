@@ -16,5 +16,8 @@ router.get('/billing', clientController.getClientBilling);
 router.get('/invoices/:invoiceId/download', clientController.downloadInvoice);
 router.get('/requests', clientController.listClientSupportRequests);
 router.post('/requests', clientController.createClientSupportRequest);
+router.get('/credits', clientController.getClientCredits);
+router.post('/credits/add', clientController.addClientAmount);
+router.post('/credits/convert', clientController.convertClientCredits);
 
 module.exports = router;

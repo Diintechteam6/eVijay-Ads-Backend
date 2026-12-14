@@ -22,6 +22,7 @@ const {
   ClientInvoice,
   ClientPayment,
   SupportTicket,
+  ClientCreditTransaction,
   serialize
 } = require('../model');
 
@@ -30,7 +31,7 @@ async function getClientHome(req, res) {
 
   const [client, campaigns, assignments, invoices, recentHistory] = await Promise.all([
     Client.findById(clientId).select(
-      'client_code company_name brand_name contact_person email mobile billing_address gstin logo_url gps_detail_level allow_campaign_creation allow_assignment_requests allow_support_requests'
+      'client_code company_name brand_name business_category wallet_amount credit_balance contact_person email mobile billing_address gstin logo_url gps_detail_level allow_campaign_creation allow_assignment_requests allow_support_requests'
     ).lean(),
     Campaign.find({ client_id: clientId }).sort({ _id: -1 }).lean(),
     VehicleAdAssignment.find({ client_id: clientId }).select('campaign_id status').lean(),
@@ -165,6 +166,7 @@ async function listClientCampaignsAndVehicles(req, res) {
         assignment_code: row.assignment_code,
         vehicle_id: String(v?._id),
         vehicle_code: v?.vehicle_code,
+        registration_number: v?.registration_number || null,
         vehicle_category: row.vehicle_category || v?.vehicle_category || 'E_RICKSHAW',
         masked_identifier: v?.masked_identifier,
         city: row.city || v?.city,
@@ -573,6 +575,119 @@ async function updateClientProfile(req, res) {
   });
 }
 
+const CREDIT_PER_DAY_RATE = 100;
+const INR_TO_CREDIT_RATE = 1;
+
+async function getClientCredits(req, res) {
+  const [client, transactions] = await Promise.all([
+    Client.findById(req.clientId).select('client_code company_name wallet_amount credit_balance').lean(),
+    ClientCreditTransaction.find({ client_id: req.clientId }).sort({ _id: -1 }).limit(50).lean()
+  ]);
+  if (!client) throw new AppError(404, 'Client not found');
+
+  res.json({
+    wallet_amount: Number(client.wallet_amount || 0),
+    credit_balance: Number(client.credit_balance || 0),
+    conversion_rate: INR_TO_CREDIT_RATE,
+    credit_per_day_rate: CREDIT_PER_DAY_RATE,
+    transactions: transactions.map(serialize)
+  });
+}
+
+async function addClientAmount(req, res) {
+  const { amount, payment_method = 'UPI', reference = '', note = '' } = req.body || {};
+  const numericAmount = Number(amount);
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new AppError(400, 'Please enter a valid amount greater than 0');
+  }
+
+  const client = await Client.findById(req.clientId);
+  if (!client) throw new AppError(404, 'Client not found');
+
+  client.wallet_amount = Number((Number(client.wallet_amount || 0) + numericAmount).toFixed(2));
+  await client.save();
+
+  const txCode = await nextCode('client_credit_transactions', 'CRD', 4);
+  const txDoc = await ClientCreditTransaction.create({
+    tx_code: txCode,
+    client_id: client._id,
+    tx_type: 'ADD_AMOUNT',
+    amount_inr: numericAmount,
+    credits: 0,
+    conversion_rate: INR_TO_CREDIT_RATE,
+    payment_method: String(payment_method || 'UPI').trim(),
+    reference: reference ? String(reference).trim() : `PAY-${Date.now().toString().slice(-6)}`,
+    note: note ? String(note).trim() : 'Added funds to client wallet',
+    created_by: req.user._id
+  });
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'CLIENT_WALLET_ADDED',
+    entityType: 'clients',
+    entityId: String(client._id),
+    clientId: client._id,
+    after: { amount_inr: numericAmount, wallet_amount: client.wallet_amount }
+  });
+
+  res.status(201).json({
+    wallet_amount: client.wallet_amount,
+    credit_balance: Number(client.credit_balance || 0),
+    transaction: serialize(txDoc)
+  });
+}
+
+async function convertClientCredits(req, res) {
+  const { amount } = req.body || {};
+  const numericAmount = Number(amount);
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new AppError(400, 'Please enter a valid amount to convert');
+  }
+
+  const client = await Client.findById(req.clientId);
+  if (!client) throw new AppError(404, 'Client not found');
+
+  const currentWallet = Number(client.wallet_amount || 0);
+  if (numericAmount > currentWallet) {
+    throw new AppError(400, `Insufficient wallet balance (Available: ₹${currentWallet}). Please add amount first.`);
+  }
+
+  const creditsToAdd = Math.round(numericAmount * INR_TO_CREDIT_RATE);
+  client.wallet_amount = Number((currentWallet - numericAmount).toFixed(2));
+  client.credit_balance = Number(client.credit_balance || 0) + creditsToAdd;
+  await client.save();
+
+  const txCode = await nextCode('client_credit_transactions', 'CRD', 4);
+  const txDoc = await ClientCreditTransaction.create({
+    tx_code: txCode,
+    client_id: client._id,
+    tx_type: 'CONVERT_TO_CREDIT',
+    amount_inr: numericAmount,
+    credits: creditsToAdd,
+    conversion_rate: INR_TO_CREDIT_RATE,
+    payment_method: 'WALLET',
+    reference: txCode,
+    note: `Converted ₹${numericAmount} into ${creditsToAdd} Ad Credits`,
+    created_by: req.user._id
+  });
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'CLIENT_CREDITS_CONVERTED',
+    entityType: 'clients',
+    entityId: String(client._id),
+    clientId: client._id,
+    after: { amount_inr: numericAmount, credits: creditsToAdd, credit_balance: client.credit_balance }
+  });
+
+  res.status(201).json({
+    wallet_amount: client.wallet_amount,
+    credit_balance: client.credit_balance,
+    credits_added: creditsToAdd,
+    transaction: serialize(txDoc)
+  });
+}
+
 module.exports = {
   getClientHome,
   listClientCampaignsAndVehicles,
@@ -583,5 +698,8 @@ module.exports = {
   createClientCampaign,
   createClientSupportRequest,
   listClientSupportRequests,
-  updateClientProfile
+  updateClientProfile,
+  getClientCredits,
+  addClientAmount,
+  convertClientCredits
 };

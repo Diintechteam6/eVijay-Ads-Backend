@@ -10,6 +10,9 @@ const clientSchema = new mongoose.Schema({
   billing_address: { type: String, default: null },
   gstin: { type: String, default: null },
   logo_url: { type: String, default: null },
+  business_category: { type: String, default: 'All Others' },
+  wallet_amount: { type: Number, default: 0 },
+  credit_balance: { type: Number, default: 0 },
   status: { type: String, enum: ['ACTIVE', 'SUSPENDED', 'INACTIVE'], default: 'ACTIVE' },
   gps_detail_level: { type: String, enum: ['PRECISE', 'AREA_ONLY', 'DISABLED'], default: 'PRECISE' },
   allow_campaign_creation: { type: Boolean, default: false },
@@ -66,9 +69,24 @@ const adCreativeSchema = new mongoose.Schema({
 });
 applySchemaOptions(adCreativeSchema);
 
+const clientCreditTxSchema = new mongoose.Schema({
+  tx_code: { type: String, required: true, unique: true },
+  client_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Client', required: true, index: true },
+  tx_type: { type: String, enum: ['ADD_AMOUNT', 'CONVERT_TO_CREDIT', 'ADMIN_CREDIT', 'CAMPAIGN_DEBIT'], required: true },
+  amount_inr: { type: Number, default: 0 },
+  credits: { type: Number, default: 0 },
+  conversion_rate: { type: Number, default: 1 },
+  payment_method: { type: String, default: 'UPI' },
+  reference: { type: String, default: null },
+  note: { type: String, default: null },
+  created_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
+});
+applySchemaOptions(clientCreditTxSchema);
+
 module.exports = {
   Client: mongoose.model('Client', clientSchema, 'clients'),
   ClientUser: mongoose.model('ClientUser', clientUserSchema, 'client_users'),
   Campaign: mongoose.model('Campaign', campaignSchema, 'campaigns'),
-  AdCreative: mongoose.model('AdCreative', adCreativeSchema, 'ad_creatives')
+  AdCreative: mongoose.model('AdCreative', adCreativeSchema, 'ad_creatives'),
+  ClientCreditTransaction: mongoose.model('ClientCreditTransaction', clientCreditTxSchema, 'client_credit_transactions')
 };

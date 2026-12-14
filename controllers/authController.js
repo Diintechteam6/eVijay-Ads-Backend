@@ -78,6 +78,7 @@ async function buildUserResponse(userId) {
     role_code: user.role_code,
     role_display_name: role ? role.display_name : user.role_code,
     assigned_city: user.assigned_city || null,
+    assigned_zone: user.assigned_zone || null,
     name: user.name,
     email: user.email,
     mobile: user.mobile,
@@ -200,10 +201,13 @@ async function adminLogin(req, res) {
   }
   const panelScope = String(login_panel || '').trim().toUpperCase();
   if (panelScope === 'SUPER_ADMIN' && user.role_code !== 'SUPER_ADMIN') {
-    throw new AppError(403, 'Only Super Admin accounts can sign in at /superAdmin/login. Please use /admin/login.');
+    throw new AppError(403, 'Only Super Admin accounts can sign in at /superAdmin/login.');
   }
-  if (panelScope === 'CITY_ADMIN' && user.role_code === 'SUPER_ADMIN') {
-    throw new AppError(403, 'Super Admin accounts must sign in at /superAdmin/login.');
+  if (panelScope === 'AREA_MANAGER' && user.role_code !== 'AREA_MANAGER') {
+    throw new AppError(403, 'Only Area Manager accounts can sign in at /areaManager/login.');
+  }
+  if (panelScope === 'CITY_ADMIN' && (user.role_code === 'SUPER_ADMIN' || user.role_code === 'AREA_MANAGER')) {
+    throw new AppError(403, `Please sign in at ${user.role_code === 'SUPER_ADMIN' ? '/superAdmin/login' : '/areaManager/login'}.`);
   }
 
   if (user.two_factor_enabled) {
@@ -876,5 +880,6 @@ module.exports = {
   logout,
   revokeAllSessions,
   getMe,
-  buildUserResponse
+  buildUserResponse,
+  issueTokensForUser
 };

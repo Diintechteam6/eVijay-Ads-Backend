@@ -11,6 +11,18 @@ function notFoundHandler(req, res) {
 }
 
 function errorHandler(err, req, res, _next) {
+  if (err?.code === 11000) {
+    const key = Object.keys(err.keyPattern || err.keyValue || {})[0] || '';
+    const fieldHint = key.includes('email')
+      ? 'email'
+      : key.includes('mobile')
+        ? 'mobile number'
+        : key || 'value';
+    return res.status(409).json({
+      error: `Duplicate ${fieldHint}: an account with this ${fieldHint} already exists.`
+    });
+  }
+
   const status = err.statusCode || 500;
   if (status >= 500 && process.env.NODE_ENV !== 'test') {
     console.error('[Error]', err);

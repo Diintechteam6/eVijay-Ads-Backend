@@ -21,6 +21,7 @@ const {
   updateAssignmentStatus
 } = require('../services/assignmentService');
 const { computeAssignmentDayStats } = require('../services/earningsService');
+const { issueTokensForUser, buildUserResponse } = require('./authController');
 const { AppError } = require('../middleware/error');
 
 function getAdminCityScope(req) {
@@ -59,6 +60,7 @@ const {
   ClientInvoice,
   ClientPayment,
   SupportTicket,
+  ClientCreditTransaction,
   AdSpaceCatalog,
   CityAdPricing,
   serialize
@@ -289,14 +291,15 @@ async function listStaff(req, res) {
 }
 
 async function createStaff(req, res) {
-  const { name, email, mobile, password, role_code, assigned_city = null, two_factor_enabled = false } = req.body || {};
-  const allowedRoles = ['SUPER_ADMIN', 'CITY_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'];
+  const { name, email, mobile, password, role_code, assigned_city = null, assigned_zone = null, two_factor_enabled = false } = req.body || {};
+  const allowedRoles = ['SUPER_ADMIN', 'CITY_ADMIN', 'AREA_MANAGER', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'];
   if (!name || (!email && !mobile) || !password || !allowedRoles.includes(role_code)) {
     throw new AppError(400, 'name, email or mobile, password, and valid admin role_code are required');
   }
   const cleanCity = assigned_city ? String(assigned_city).trim() : null;
-  if (role_code === 'CITY_ADMIN' && !cleanCity) {
-    throw new AppError(400, 'assigned_city is required for CITY_ADMIN role');
+  const cleanZone = assigned_zone ? String(assigned_zone).trim() : null;
+  if ((role_code === 'CITY_ADMIN' || role_code === 'AREA_MANAGER') && !cleanCity) {
+    throw new AppError(400, `assigned_city is required for ${role_code} role`);
   }
 
   const userUid = await nextCode('users', 'USR', 4);
@@ -309,6 +312,7 @@ async function createStaff(req, res) {
       portal: 'ADMIN',
       role_code,
       assigned_city: role_code === 'SUPER_ADMIN' ? null : cleanCity,
+      assigned_zone: role_code === 'AREA_MANAGER' ? cleanZone : null,
       name: name.trim(),
       email: email || null,
       mobile: mobile || null,
@@ -470,6 +474,7 @@ async function createClient(req, res) {
     billing_address,
     gstin,
     logo,
+    business_category = 'All Others',
     gps_detail_level = 'PRECISE',
     allow_campaign_creation = false,
     allow_assignment_requests = true,
@@ -480,6 +485,22 @@ async function createClient(req, res) {
 
   if (!company_name || !contact_person || !mobile || !email) {
     throw new AppError(400, 'company_name, contact_person, mobile, and email are required');
+  }
+
+  if (initial_user && (initial_user.email || initial_user.mobile)) {
+    const dupConditions = [];
+    if (initial_user.email) {
+      dupConditions.push({ email_lower: String(initial_user.email).trim().toLowerCase() });
+    }
+    if (initial_user.mobile) {
+      dupConditions.push({ mobile: String(initial_user.mobile).trim() });
+    }
+    if (dupConditions.length > 0) {
+      const existingUser = await User.findOne({ portal: 'CLIENT', $or: dupConditions }).lean();
+      if (existingUser) {
+        throw new AppError(409, 'A Client login user with this email or mobile already exists. Please use a different Login Email/Mobile.');
+      }
+    }
   }
 
   const result = await withTransaction(async (session) => {
@@ -496,6 +517,7 @@ async function createClient(req, res) {
       billing_address: billing_address || null,
       gstin: gstin || null,
       logo_url: logoUrl,
+      business_category: String(business_category || 'All Others').trim() || 'All Others',
       status: 'ACTIVE',
       gps_detail_level,
       allow_campaign_creation: Boolean(allow_campaign_creation),
@@ -626,6 +648,7 @@ async function updateClient(req, res) {
   if (body.billing_address !== undefined) existing.billing_address = body.billing_address;
   if (body.gstin !== undefined) existing.gstin = body.gstin;
   if (body.status !== undefined) existing.status = body.status;
+  if (body.business_category !== undefined) existing.business_category = String(body.business_category || 'All Others').trim() || 'All Others';
   if (body.gps_detail_level !== undefined) existing.gps_detail_level = body.gps_detail_level;
   if (body.allow_campaign_creation !== undefined) existing.allow_campaign_creation = Boolean(body.allow_campaign_creation);
   if (body.allow_assignment_requests !== undefined) existing.allow_assignment_requests = Boolean(body.allow_assignment_requests);
@@ -645,6 +668,90 @@ async function updateClient(req, res) {
   });
 
   res.json({ client: updated });
+}
+
+async function impersonateClient(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Client not found');
+  const client = await Client.findById(id).lean();
+  if (!client) throw new AppError(404, 'Client not found');
+  if (client.status !== 'ACTIVE') {
+    throw new AppError(403, `Client account is ${client.status.toLowerCase()}. Activate it before logging in.`);
+  }
+
+  const clientUsers = await ClientUser.find({ client_id: client._id, status: 'ACTIVE' }).lean();
+  const preferredCu =
+    clientUsers.find((cu) => cu.client_role === 'CLIENT_OWNER') ||
+    clientUsers[0];
+  if (!preferredCu) {
+    throw new AppError(404, 'No active portal user found for this client');
+  }
+
+  const user = await User.findOne({ _id: preferredCu.user_id, portal: 'CLIENT' });
+  if (!user || user.status !== 'ACTIVE') {
+    throw new AppError(403, 'Client portal user is not active');
+  }
+
+  const tokens = await issueTokensForUser(user, req);
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_CLIENT_LOGIN',
+    entityType: 'clients',
+    entityId: client._id,
+    clientId: client._id,
+    after: { impersonated_user_id: String(user._id), client_code: client.client_code }
+  });
+
+  res.json({
+    ...tokens,
+    user: await buildUserResponse(user._id),
+    client: serialize(client)
+  });
+}
+
+async function addClientCreditsByAdmin(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Client not found');
+  const { credits, note = '' } = req.body || {};
+  const creditAmount = Math.round(Number(credits));
+  if (!Number.isFinite(creditAmount) || creditAmount <= 0) {
+    throw new AppError(400, 'Please enter a valid number of credits greater than 0');
+  }
+
+  const client = await Client.findById(id);
+  if (!client) throw new AppError(404, 'Client not found');
+
+  client.credit_balance = Number(client.credit_balance || 0) + creditAmount;
+  await client.save();
+
+  const txCode = await nextCode('client_credit_transactions', 'CRD', 4);
+  const txDoc = await ClientCreditTransaction.create({
+    tx_code: txCode,
+    client_id: client._id,
+    tx_type: 'ADMIN_CREDIT',
+    amount_inr: creditAmount,
+    credits: creditAmount,
+    conversion_rate: 1,
+    payment_method: 'SUPER_ADMIN',
+    reference: txCode,
+    note: note ? String(note).trim() : `Credits added by ${req.user.name || 'Super Admin'}`,
+    created_by: req.user._id
+  });
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_CLIENT_CREDITS_ADDED',
+    entityType: 'clients',
+    entityId: String(client._id),
+    clientId: client._id,
+    after: { credits_added: creditAmount, credit_balance: client.credit_balance }
+  });
+
+  res.status(201).json({
+    client: serialize(client),
+    credit_balance: client.credit_balance,
+    transaction: serialize(txDoc)
+  });
 }
 
 async function createClientUser(req, res) {
@@ -2215,6 +2322,8 @@ module.exports = {
   createClient,
   getClientDetail,
   updateClient,
+  impersonateClient,
+  addClientCreditsByAdmin,
   createClientUser,
   updateClientUser,
   listCampaigns,
