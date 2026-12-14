@@ -58,6 +58,7 @@ async function authenticate(req, res, next) {
       portal: user.portal,
       role_code: user.role_code,
       role_display_name: role ? role.display_name : user.role_code,
+      assigned_state: user.assigned_state || null,
       assigned_city: user.assigned_city || null,
       assigned_zone: user.assigned_zone || null,
       name: user.name,

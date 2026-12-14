@@ -14,6 +14,7 @@ const {
 } = require('../utils/crypto');
 const { nextCode } = require('../utils/codes');
 const { verifyGoogleIdToken } = require('../utils/googleAuth');
+const { assertGlobalUniqueContact } = require('../utils/uniqueUser');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog } = require('../utils/audit');
 const { AppError } = require('../middleware/error');
@@ -77,6 +78,7 @@ async function buildUserResponse(userId) {
     portal: user.portal,
     role_code: user.role_code,
     role_display_name: role ? role.display_name : user.role_code,
+    assigned_state: user.assigned_state || null,
     assigned_city: user.assigned_city || null,
     assigned_zone: user.assigned_zone || null,
     name: user.name,
@@ -203,11 +205,15 @@ async function adminLogin(req, res) {
   if (panelScope === 'SUPER_ADMIN' && user.role_code !== 'SUPER_ADMIN') {
     throw new AppError(403, 'Only Super Admin accounts can sign in at /superAdmin/login.');
   }
+  if (panelScope === 'STATE_ADMIN' && user.role_code !== 'STATE_ADMIN') {
+    throw new AppError(403, 'Only State Admin accounts can sign in at /stateAdmin/login.');
+  }
   if (panelScope === 'AREA_MANAGER' && user.role_code !== 'AREA_MANAGER') {
     throw new AppError(403, 'Only Area Manager accounts can sign in at /areaManager/login.');
   }
-  if (panelScope === 'CITY_ADMIN' && (user.role_code === 'SUPER_ADMIN' || user.role_code === 'AREA_MANAGER')) {
-    throw new AppError(403, `Please sign in at ${user.role_code === 'SUPER_ADMIN' ? '/superAdmin/login' : '/areaManager/login'}.`);
+  if (panelScope === 'CITY_ADMIN' && ['SUPER_ADMIN', 'STATE_ADMIN', 'AREA_MANAGER'].includes(user.role_code)) {
+    const targetPath = user.role_code === 'SUPER_ADMIN' ? '/superAdmin/login' : (user.role_code === 'STATE_ADMIN' ? '/stateAdmin/login' : '/areaManager/login');
+    throw new AppError(403, `Please sign in at ${targetPath}.`);
   }
 
   if (user.two_factor_enabled) {
@@ -340,7 +346,7 @@ async function partnerLogin(req, res) {
 }
 
 async function googleLogin(req, res) {
-  const { portal, id_token, credential } = req.body || {};
+  const { portal, id_token, credential, login_panel } = req.body || {};
   const targetPortal = String(portal || '').trim().toUpperCase();
 
   if (targetPortal === 'SUPER_ADMIN' || targetPortal === 'SUPERADMIN') {
@@ -372,6 +378,16 @@ async function googleLogin(req, res) {
       }
       if (user.status !== 'ACTIVE') {
         throw new AppError(403, `Admin account is ${user.status.toLowerCase()}`);
+      }
+      const panelScope = String(login_panel || '').trim().toUpperCase();
+      if (panelScope === 'STATE_ADMIN' && user.role_code !== 'STATE_ADMIN') {
+        throw new AppError(403, 'Only State Admin accounts can sign in at /stateAdmin/login.');
+      }
+      if (panelScope === 'AREA_MANAGER' && user.role_code !== 'AREA_MANAGER') {
+        throw new AppError(403, 'Only Area Manager accounts can sign in at /areaManager/login.');
+      }
+      if (panelScope === 'CITY_ADMIN' && (user.role_code === 'AREA_MANAGER' || user.role_code === 'STATE_ADMIN')) {
+        throw new AppError(403, `Please sign in at ${user.role_code === 'STATE_ADMIN' ? '/stateAdmin/login' : '/areaManager/login'}.`);
       }
     }
 
@@ -427,6 +443,7 @@ async function googleLogin(req, res) {
       });
     }
   } else {
+    await assertGlobalUniqueContact({ email: googleProfile.email });
     if (targetPortal === 'ADMIN') {
       throw new AppError(403, `No Admin staff account found for ${googleProfile.email}. Ask Super Admin to add your email in Staff & Settings.`);
     }
@@ -643,10 +660,7 @@ async function partnerRegister(req, res) {
   const cleanReg = String(registration_number).toUpperCase().replace(/\s+/g, '');
 
   const result = await withTransaction(async (session) => {
-    const existingUser = await User.findOne({ portal: 'PARTNER', mobile: mobile.trim() }).session(session || null);
-    if (existingUser) {
-      throw new AppError(409, 'A partner account with this mobile number already exists');
-    }
+    await assertGlobalUniqueContact({ mobile: mobile.trim(), session });
     const existingVehicle = await Vehicle.findOne({ registration_number: cleanReg }).session(session || null);
     if (existingVehicle) {
       throw new AppError(409, 'A vehicle with this registration number is already registered');

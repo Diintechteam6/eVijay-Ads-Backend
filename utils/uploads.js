@@ -7,6 +7,7 @@ const { isR2Configured, uploadBufferToR2 } = require('./r2');
 
 const ALLOWED_CATEGORIES = new Set([
   'logos',
+  'avatars',
   'creatives',
   'vehicles',
   'partners',

@@ -45,6 +45,33 @@ const ROLE_DEFINITIONS = [
     ]
   },
   {
+    role_code: 'STATE_ADMIN',
+    portal: 'ADMIN',
+    display_name: 'State Admin',
+    description: 'Manages state-level City Admins, Area Managers, clients, partners, vehicles, campaigns, pricing, and finance across an assigned state.',
+    permissions: [
+      'admin:overview',
+      'clients:read',
+      'clients:write',
+      'client_users:manage',
+      'campaigns:read',
+      'campaigns:write',
+      'creatives:write',
+      'partners:read',
+      'partners:approve',
+      'vehicles:read',
+      'vehicles:write',
+      'assignments:read',
+      'assignments:write',
+      'installations:write',
+      'gps:read',
+      'finance:read',
+      'finance:write',
+      'support:read',
+      'support:write'
+    ]
+  },
+  {
     role_code: 'CITY_ADMIN',
     portal: 'ADMIN',
     display_name: 'City Admin',
@@ -65,6 +92,8 @@ const ROLE_DEFINITIONS = [
       'assignments:write',
       'installations:write',
       'gps:read',
+      'finance:read',
+      'finance:write',
       'support:read',
       'support:write'
     ]
@@ -77,7 +106,11 @@ const ROLE_DEFINITIONS = [
     permissions: [
       'admin:overview',
       'clients:read',
+      'clients:write',
+      'client_users:manage',
       'campaigns:read',
+      'campaigns:write',
+      'creatives:write',
       'partners:read',
       'partners:approve',
       'vehicles:read',
@@ -86,6 +119,8 @@ const ROLE_DEFINITIONS = [
       'assignments:write',
       'installations:write',
       'gps:read',
+      'finance:read',
+      'finance:write',
       'support:read',
       'support:write'
     ]
@@ -111,6 +146,8 @@ const ROLE_DEFINITIONS = [
       'assignments:write',
       'installations:write',
       'gps:read',
+      'finance:read',
+      'finance:write',
       'support:read',
       'support:write'
     ]
@@ -123,7 +160,11 @@ const ROLE_DEFINITIONS = [
     permissions: [
       'admin:overview',
       'clients:read',
+      'clients:write',
+      'client_users:manage',
       'campaigns:read',
+      'campaigns:write',
+      'creatives:write',
       'partners:read',
       'partners:payout_details',
       'vehicles:read',
@@ -142,6 +183,8 @@ const ROLE_DEFINITIONS = [
       'partners:read',
       'vehicles:read',
       'gps:read',
+      'finance:read',
+      'finance:write',
       'support:read',
       'support:write'
     ]

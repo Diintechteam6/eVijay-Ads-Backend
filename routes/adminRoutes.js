@@ -1,6 +1,7 @@
 const express = require('express');
 const adminController = require('../controllers/adminController');
 const opsController = require('../controllers/adminOpsController');
+const broadcastController = require('../controllers/broadcastController');
 const { authenticate, requirePortal, requirePermission } = require('../middleware/auth');
 
 const router = express.Router();
@@ -10,11 +11,20 @@ router.use(authenticate, requirePortal('ADMIN'));
 // Overview
 router.get('/overview', requirePermission('admin:overview'), adminController.getOverview);
 
-// Staff & settings (Super Admin)
-router.get('/staff', requirePermission('admin:users:manage'), adminController.listStaff);
-router.post('/staff', requirePermission('admin:users:manage'), adminController.createStaff);
-router.patch('/staff/:id', requirePermission('admin:users:manage'), adminController.updateStaff);
-router.delete('/staff/:id', requirePermission('admin:users:manage'), adminController.deleteStaff);
+function requireStaffManager(req, res, next) {
+  const role = req.user?.role_code;
+  if (role === 'SUPER_ADMIN' || role === 'STATE_ADMIN' || role === 'CITY_ADMIN') {
+    return next();
+  }
+  return res.status(403).json({ error: 'Only Super Admin, State Admin, or City Admin can manage staff' });
+}
+
+// Staff & settings (Super Admin + City-scoped Area Managers for City Admin)
+router.get('/staff', requireStaffManager, adminController.listStaff);
+router.post('/staff', requireStaffManager, adminController.createStaff);
+router.patch('/staff/:id', requireStaffManager, adminController.updateStaff);
+router.post('/staff/:id/impersonate', requireStaffManager, adminController.impersonateStaff);
+router.delete('/staff/:id', requireStaffManager, adminController.deleteStaff);
 router.get('/settings', requirePermission('admin:overview'), adminController.getSettings);
 router.put('/settings', requirePermission('admin:settings:manage'), adminController.updateSettings);
 router.get('/audit-logs', requirePermission('audit:read'), opsController.listAuditLogs);
@@ -38,6 +48,11 @@ router.patch('/campaigns/:id', requirePermission('campaigns:write'), adminContro
 router.delete('/campaigns/:id', requirePermission('campaigns:write'), adminController.deleteCampaign);
 router.post('/campaigns/:id/creatives', requirePermission('creatives:write'), adminController.addCampaignCreative);
 
+// Paid client campaign requests & partner broadcasts
+router.get('/broadcasts', requirePermission('campaigns:read'), broadcastController.listAdminBroadcasts);
+router.post('/broadcasts/:id/send', requirePermission('campaigns:write'), broadcastController.sendBroadcastToPartners);
+router.post('/broadcasts/:id/schedule', requirePermission('campaigns:write'), broadcastController.scheduleBroadcastInstallation);
+
 // Advertisement spaces & city-wise pricing
 router.get('/spaces', requirePermission('campaigns:read'), adminController.listAdSpaces);
 router.post('/spaces', requirePermission('campaigns:write'), adminController.createAdSpace);
@@ -53,6 +68,7 @@ router.get('/pricing/calculate', requirePermission('assignments:read'), adminCon
 router.get('/partners', requirePermission('partners:read'), adminController.listPartners);
 router.post('/partners', requirePermission('partners:approve'), adminController.createPartnerByAdmin);
 router.get('/partners/:id', requirePermission('partners:read'), adminController.getPartnerDetail);
+router.post('/partners/:id/impersonate', requirePermission('partners:read'), adminController.impersonatePartner);
 router.patch('/partners/:id/approval', requirePermission('partners:approve'), adminController.approveOrRejectPartner);
 router.delete('/partners/:id', requirePermission('partners:approve'), adminController.deletePartner);
 

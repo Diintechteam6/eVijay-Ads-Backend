@@ -1,5 +1,6 @@
 const express = require('express');
 const clientController = require('../controllers/clientController');
+const broadcastController = require('../controllers/broadcastController');
 const { authenticate, requirePortal, requireClientTenant } = require('../middleware/auth');
 
 const router = express.Router();
@@ -16,6 +17,7 @@ router.get('/billing', clientController.getClientBilling);
 router.get('/invoices/:invoiceId/download', clientController.downloadInvoice);
 router.get('/requests', clientController.listClientSupportRequests);
 router.post('/requests', clientController.createClientSupportRequest);
+router.post('/book-campaign', broadcastController.bookClientCampaignAndPay);
 router.get('/credits', clientController.getClientCredits);
 router.post('/credits/add', clientController.addClientAmount);
 router.post('/credits/convert', clientController.convertClientCredits);

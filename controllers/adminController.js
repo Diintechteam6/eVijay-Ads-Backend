@@ -22,12 +22,72 @@ const {
 } = require('../services/assignmentService');
 const { computeAssignmentDayStats } = require('../services/earningsService');
 const { issueTokensForUser, buildUserResponse } = require('./authController');
+const { assertGlobalUniqueContact } = require('../utils/uniqueUser');
 const { AppError } = require('../middleware/error');
 
+const STATE_TO_CITIES = {
+  bihar: ['Muzaffarpur', 'Patna', 'Samastipur', 'Darbhanga', 'Gaya', 'Bhagalpur'],
+  'uttar pradesh': ['Lucknow', 'Kanpur', 'Varanasi', 'Noida', 'Agra', 'Muzaffarnagar', 'Ghaziabad', 'Prayagraj'],
+  delhi: ['Delhi', 'New Delhi'],
+  haryana: ['Gurugram', 'Faridabad', 'Panipat'],
+  rajasthan: ['Jaipur', 'Udaipur', 'Jodhpur']
+};
+
+function getAdminStateScope(req) {
+  if (req.user?.role_code !== 'STATE_ADMIN') return null;
+  const st = String(req.user?.assigned_state || '').trim();
+  return st || null;
+}
+
+function getStateCities(stateName) {
+  const key = String(stateName || '').trim().toLowerCase();
+  return STATE_TO_CITIES[key] || [];
+}
+
 function getAdminCityScope(req) {
-  if (req.user?.role_code === 'SUPER_ADMIN') return null;
+  if (req.user?.role_code === 'SUPER_ADMIN' || req.user?.role_code === 'STATE_ADMIN') return null;
   const city = String(req.user?.assigned_city || '').trim();
   return city || null;
+}
+
+function buildScopeCityFilter(req) {
+  const stateScope = getAdminStateScope(req);
+  if (stateScope) {
+    const cities = getStateCities(stateScope);
+    if (cities.length > 0) {
+      return { city: { $in: cities.map((c) => buildExactCityRegex(c)) } };
+    }
+    return {};
+  }
+  const cityScope = getAdminCityScope(req);
+  return cityScope ? { city: buildExactCityRegex(cityScope) } : {};
+}
+
+function getAdminZoneScope(req) {
+  if (req.user?.role_code !== 'AREA_MANAGER') return null;
+  const zone = String(req.user?.assigned_zone || '').trim();
+  return zone || null;
+}
+
+function buildZoneTokens(zoneStr) {
+  return String(zoneStr || '')
+    .split(/[,&/|]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function matchesZoneValue(value, zoneScope) {
+  if (!zoneScope) return true;
+  const target = String(value || '').toLowerCase();
+  if (!target) return false;
+  return buildZoneTokens(zoneScope).some((tok) => target.includes(tok.toLowerCase()));
+}
+
+function buildZoneRegex(zoneScope) {
+  const tokens = buildZoneTokens(zoneScope);
+  if (tokens.length === 0) return null;
+  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(escaped.join('|'), 'i');
 }
 
 function buildExactCityRegex(city) {
@@ -35,6 +95,17 @@ function buildExactCityRegex(city) {
 }
 
 function assertCityAccess(req, targetCity, entityLabel = 'record') {
+  const stateScope = getAdminStateScope(req);
+  if (stateScope) {
+    const allowedCities = getStateCities(stateScope);
+    if (allowedCities.length > 0 && targetCity) {
+      const normalized = String(targetCity).trim().toLowerCase();
+      if (!allowedCities.some((c) => c.toLowerCase() === normalized)) {
+        throw new AppError(403, `State Admin access is restricted to ${stateScope} (${entityLabel} belongs to ${targetCity})`);
+      }
+    }
+    return;
+  }
   const scope = getAdminCityScope(req);
   if (!scope) return;
   if (!targetCity || String(targetCity).trim().toLowerCase() !== scope.toLowerCase()) {
@@ -68,15 +139,19 @@ const {
 
 async function getOverview(req, res) {
   const cityScope = getAdminCityScope(req);
-  const cityFilter = cityScope ? { city: buildExactCityRegex(cityScope) } : {};
+  const stateScope = getAdminStateScope(req);
+  const zoneScope = getAdminZoneScope(req);
+  const zoneRegex = zoneScope ? buildZoneRegex(zoneScope) : null;
+  const cityFilter = buildScopeCityFilter(req);
+  const vehicleFilter = zoneRegex ? { ...cityFilter, operating_zone: zoneRegex } : cityFilter;
 
   const [
     clients,
-    partners,
+    rawPartners,
     vehicles,
-    activeAssignments,
-    latestStoppedAssignments,
-    campaigns,
+    rawActiveAssignments,
+    rawLatestStoppedAssignments,
+    rawCampaigns,
     invoices,
     earnings,
     staleMins,
@@ -84,20 +159,37 @@ async function getOverview(req, res) {
   ] = await Promise.all([
     Client.find().select('status company_name').lean(),
     Partner.find(cityFilter).select('_id approval_status').lean(),
-    Vehicle.find(cityFilter).lean(),
+    Vehicle.find(vehicleFilter).lean(),
     VehicleAdAssignment.find({ status: { $in: ['ACTIVE', 'PAUSED'] }, ...cityFilter }).lean(),
     VehicleAdAssignment.find({ status: { $in: ['STOPPED', 'PAUSED'] }, ...cityFilter })
       .sort({ updated_at: -1 })
-      .limit(8)
-      .populate('vehicle_id', 'vehicle_code registration_number')
+      .limit(20)
+      .populate('vehicle_id', 'vehicle_code registration_number operating_zone')
       .populate('campaign_id', 'name')
       .lean(),
     Campaign.find(cityFilter).populate('client_id', 'company_name').lean(),
-    cityScope ? Promise.resolve([]) : ClientInvoice.find({ status: { $ne: 'VOID' } }).lean(),
-    cityScope ? Promise.resolve([]) : PartnerEarning.find().lean(),
+    (cityScope || stateScope) ? Promise.resolve([]) : ClientInvoice.find({ status: { $ne: 'VOID' } }).lean(),
+    (cityScope || stateScope) ? Promise.resolve([]) : PartnerEarning.find().lean(),
     getSetting('gps_stale_minutes', 5),
     getSetting('gps_unavailable_minutes', 60)
   ]);
+
+  const scopedVehicleIdSet = new Set(vehicles.map((v) => String(v._id)));
+  const scopedPartnerIdSet = new Set(vehicles.map((v) => String(v.partner_id)));
+  const partners = zoneScope
+    ? rawPartners.filter((p) => scopedPartnerIdSet.has(String(p._id)))
+    : rawPartners;
+  const activeAssignments = zoneScope
+    ? rawActiveAssignments.filter((a) => scopedVehicleIdSet.has(String(a.vehicle_id)))
+    : rawActiveAssignments;
+  const latestStoppedAssignments = (zoneScope
+    ? rawLatestStoppedAssignments.filter((a) => scopedVehicleIdSet.has(String(a.vehicle_id?._id || a.vehicle_id)))
+    : rawLatestStoppedAssignments
+  ).slice(0, 8);
+  const activeCampaignIdSet = new Set(activeAssignments.map((a) => String(a.campaign_id)));
+  const campaigns = zoneScope
+    ? rawCampaigns.filter((c) => matchesZoneValue(c.target_areas, zoneScope) || activeCampaignIdSet.has(String(c._id)))
+    : rawCampaigns;
 
   let ticketScopeFilter = {};
   if (cityScope) {
@@ -268,8 +360,37 @@ async function getOverview(req, res) {
 }
 
 async function listStaff(req, res) {
+  const isSuper = req.user?.role_code === 'SUPER_ADMIN';
+  const isStateAdmin = req.user?.role_code === 'STATE_ADMIN';
+  const isCityAdmin = req.user?.role_code === 'CITY_ADMIN';
+  if (!isSuper && !isStateAdmin && !isCityAdmin) {
+    throw new AppError(403, 'Insufficient permissions to view staff');
+  }
+
+  const query = { portal: 'ADMIN' };
+  if (isStateAdmin) {
+    query.role_code = { $in: ['CITY_ADMIN', 'AREA_MANAGER'] };
+    const st = String(req.user?.assigned_state || '').trim();
+    if (st) {
+      const escapedState = st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const stateCities = getStateCities(st);
+      const orClause = [{ assigned_state: new RegExp(`^\\s*${escapedState}\\s*$`, 'i') }];
+      if (stateCities.length > 0) {
+        orClause.push({ assigned_city: { $in: stateCities.map((c) => buildExactCityRegex(c)) } });
+      }
+      query.$or = orClause;
+    }
+  } else if (isCityAdmin) {
+    if (!req.user?.assigned_city) {
+      return res.json({ staff: [] });
+    }
+    const escapedCity = String(req.user.assigned_city).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    query.role_code = 'AREA_MANAGER';
+    query.assigned_city = new RegExp(`^\\s*${escapedCity}\\s*$`, 'i');
+  }
+
   const [users, roles] = await Promise.all([
-    User.find({ portal: 'ADMIN' }).sort({ _id: 1 }).lean(),
+    User.find(query).sort({ _id: 1 }).lean(),
     RolePermission.find({ portal: 'ADMIN' }).lean()
   ]);
   const roleMap = new Map(roles.map((r) => [r.role_code, r.display_name]));
@@ -278,7 +399,10 @@ async function listStaff(req, res) {
     user_uid: u.user_uid,
     role_code: u.role_code,
     role_display_name: roleMap.get(u.role_code) || u.role_code,
+    assigned_state: u.assigned_state || null,
     assigned_city: u.assigned_city || null,
+    assigned_zone: u.assigned_zone || null,
+    avatar_url: u.avatar_url || null,
     name: u.name,
     email: u.email,
     mobile: u.mobile,
@@ -291,28 +415,49 @@ async function listStaff(req, res) {
 }
 
 async function createStaff(req, res) {
-  const { name, email, mobile, password, role_code, assigned_city = null, assigned_zone = null, two_factor_enabled = false } = req.body || {};
-  const allowedRoles = ['SUPER_ADMIN', 'CITY_ADMIN', 'AREA_MANAGER', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'];
-  if (!name || (!email && !mobile) || !password || !allowedRoles.includes(role_code)) {
+  const isSuper = req.user?.role_code === 'SUPER_ADMIN';
+  const isStateAdmin = req.user?.role_code === 'STATE_ADMIN';
+  const isCityAdmin = req.user?.role_code === 'CITY_ADMIN';
+  if (!isSuper && !isStateAdmin && !isCityAdmin) {
+    throw new AppError(403, 'Insufficient permissions to create staff');
+  }
+
+  const { name, email, mobile, password, role_code, assigned_state = null, assigned_city = null, assigned_zone = null, avatar_url = null, two_factor_enabled = false } = req.body || {};
+  const effectiveRole = isCityAdmin ? 'AREA_MANAGER' : role_code;
+  if (isStateAdmin && !['CITY_ADMIN', 'AREA_MANAGER'].includes(effectiveRole)) {
+    throw new AppError(403, 'State Admin can only create City Admin or Area Manager accounts');
+  }
+  const effectiveState = isStateAdmin ? req.user.assigned_state : assigned_state;
+  const effectiveCity = isCityAdmin ? req.user.assigned_city : assigned_city;
+  const allowedRoles = ['SUPER_ADMIN', 'STATE_ADMIN', 'CITY_ADMIN', 'AREA_MANAGER', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'];
+  if (!name || (!email && !mobile) || !password || !allowedRoles.includes(effectiveRole)) {
     throw new AppError(400, 'name, email or mobile, password, and valid admin role_code are required');
   }
-  const cleanCity = assigned_city ? String(assigned_city).trim() : null;
+  const cleanState = effectiveState ? String(effectiveState).trim() : null;
+  const cleanCity = effectiveCity ? String(effectiveCity).trim() : null;
   const cleanZone = assigned_zone ? String(assigned_zone).trim() : null;
-  if ((role_code === 'CITY_ADMIN' || role_code === 'AREA_MANAGER') && !cleanCity) {
-    throw new AppError(400, `assigned_city is required for ${role_code} role`);
+  if (effectiveRole === 'STATE_ADMIN' && !cleanState) {
+    throw new AppError(400, 'assigned_state is required for STATE_ADMIN role');
+  }
+  if ((effectiveRole === 'CITY_ADMIN' || effectiveRole === 'AREA_MANAGER') && !cleanCity) {
+    throw new AppError(400, `assigned_city is required for ${effectiveRole} role`);
   }
 
   const userUid = await nextCode('users', 'USR', 4);
+  await assertGlobalUniqueContact({ email, mobile });
   const hash = hashPassword(password);
+  const savedAvatarUrl = avatar_url ? await saveBase64Asset(avatar_url, 'avatars', userUid) : null;
 
   let createdDoc;
   try {
     createdDoc = await User.create({
       user_uid: userUid,
       portal: 'ADMIN',
-      role_code,
-      assigned_city: role_code === 'SUPER_ADMIN' ? null : cleanCity,
-      assigned_zone: role_code === 'AREA_MANAGER' ? cleanZone : null,
+      role_code: effectiveRole,
+      assigned_state: effectiveRole === 'SUPER_ADMIN' ? null : cleanState,
+      assigned_city: (effectiveRole === 'SUPER_ADMIN' || effectiveRole === 'STATE_ADMIN') ? null : cleanCity,
+      assigned_zone: effectiveRole === 'AREA_MANAGER' ? cleanZone : null,
+      avatar_url: savedAvatarUrl,
       name: name.trim(),
       email: email || null,
       mobile: mobile || null,
@@ -332,6 +477,7 @@ async function createStaff(req, res) {
     user_uid: createdDoc.user_uid,
     portal: createdDoc.portal,
     role_code: createdDoc.role_code,
+    assigned_state: createdDoc.assigned_state || null,
     assigned_city: createdDoc.assigned_city || null,
     name: createdDoc.name,
     email: createdDoc.email,
@@ -355,24 +501,54 @@ async function createStaff(req, res) {
 async function updateStaff(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Staff user not found');
-  const { role_code, assigned_city, status, two_factor_enabled, password } = req.body || {};
+  const isSuper = req.user?.role_code === 'SUPER_ADMIN';
+  const isStateAdmin = req.user?.role_code === 'STATE_ADMIN';
+  const isCityAdmin = req.user?.role_code === 'CITY_ADMIN';
+  if (!isSuper && !isStateAdmin && !isCityAdmin) {
+    throw new AppError(403, 'Insufficient permissions to update staff');
+  }
+
+  const { role_code, assigned_state, assigned_city, assigned_zone, avatar_url, status, two_factor_enabled, password, name, email, mobile } = req.body || {};
   const existing = await User.findOne({ _id: id, portal: 'ADMIN' });
   if (!existing) throw new AppError(404, 'Staff user not found');
 
-  const before = { role_code: existing.role_code, assigned_city: existing.assigned_city || null, status: existing.status, two_factor_enabled: existing.two_factor_enabled };
-  if (role_code) {
-    if (!['SUPER_ADMIN', 'CITY_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'].includes(role_code)) {
+  if (isStateAdmin && !['CITY_ADMIN', 'AREA_MANAGER'].includes(existing.role_code)) {
+    throw new AppError(403, 'State Admin can only manage City Admins and Area Managers');
+  }
+  if (isCityAdmin) {
+    if (existing.role_code !== 'AREA_MANAGER') {
+      throw new AppError(403, 'City Admin can only manage Area Managers');
+    }
+    assertCityAccess(req, existing.assigned_city, 'area manager');
+  }
+
+  const before = { role_code: existing.role_code, assigned_state: existing.assigned_state || null, assigned_city: existing.assigned_city || null, assigned_zone: existing.assigned_zone || null, status: existing.status, two_factor_enabled: existing.two_factor_enabled };
+  if (role_code && !isCityAdmin && !isStateAdmin) {
+    if (!['SUPER_ADMIN', 'STATE_ADMIN', 'CITY_ADMIN', 'AREA_MANAGER', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'].includes(role_code)) {
       throw new AppError(400, 'Invalid admin role_code');
     }
     existing.role_code = role_code;
   }
-  if (assigned_city !== undefined) {
-    existing.assigned_city = existing.role_code === 'SUPER_ADMIN' ? null : (assigned_city ? String(assigned_city).trim() : null);
+  if (name !== undefined && String(name).trim()) existing.name = String(name).trim();
+  if (email !== undefined) existing.email = email ? String(email).trim() : null;
+  if (mobile !== undefined) existing.mobile = mobile ? String(mobile).trim() : null;
+  await assertGlobalUniqueContact({ email: existing.email, mobile: existing.mobile, excludeUserId: existing._id });
+  if (assigned_state !== undefined && !isCityAdmin && !isStateAdmin) {
+    existing.assigned_state = existing.role_code === 'SUPER_ADMIN' ? null : (assigned_state ? String(assigned_state).trim() : null);
   }
-  if (existing.role_code === 'CITY_ADMIN' && !existing.assigned_city) {
-    throw new AppError(400, 'assigned_city is required for CITY_ADMIN role');
+  if (assigned_city !== undefined && !isCityAdmin) {
+    existing.assigned_city = (existing.role_code === 'SUPER_ADMIN' || existing.role_code === 'STATE_ADMIN') ? null : (assigned_city ? String(assigned_city).trim() : null);
+  }
+  if (assigned_zone !== undefined) {
+    existing.assigned_zone = existing.role_code === 'AREA_MANAGER' ? (assigned_zone ? String(assigned_zone).trim() : null) : null;
+  }
+  if ((existing.role_code === 'CITY_ADMIN' || existing.role_code === 'AREA_MANAGER') && !existing.assigned_city) {
+    throw new AppError(400, `assigned_city is required for ${existing.role_code} role`);
   }
   if (status) existing.status = status;
+  if (avatar_url !== undefined) {
+    existing.avatar_url = avatar_url ? await saveBase64Asset(avatar_url, 'avatars', existing.user_uid) : null;
+  }
   if (two_factor_enabled !== undefined) existing.two_factor_enabled = Boolean(two_factor_enabled);
   if (password) existing.password_hash = hashPassword(password);
   await existing.save();
@@ -382,6 +558,7 @@ async function updateStaff(req, res) {
     user_uid: existing.user_uid,
     role_code: existing.role_code,
     assigned_city: existing.assigned_city || null,
+    assigned_zone: existing.assigned_zone || null,
     name: existing.name,
     email: existing.email,
     mobile: existing.mobile,
@@ -399,6 +576,49 @@ async function updateStaff(req, res) {
   });
 
   res.json({ staff: updated });
+}
+
+async function impersonateStaff(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Staff user not found');
+  const isSuper = req.user?.role_code === 'SUPER_ADMIN';
+  const isStateAdmin = req.user?.role_code === 'STATE_ADMIN';
+  const isCityAdmin = req.user?.role_code === 'CITY_ADMIN';
+  if (!isSuper && !isStateAdmin && !isCityAdmin) {
+    throw new AppError(403, 'Insufficient permissions to impersonate staff');
+  }
+
+  const target = await User.findOne({ _id: id, portal: 'ADMIN' });
+  if (!target) throw new AppError(404, 'Staff user not found');
+  if (isStateAdmin && !['CITY_ADMIN', 'AREA_MANAGER'].includes(target.role_code)) {
+    throw new AppError(403, 'State Admin can only log in as City Admins or Area Managers in their state');
+  }
+  if (isCityAdmin) {
+    if (target.role_code !== 'AREA_MANAGER') {
+      throw new AppError(403, 'City Admin can only log in as Area Managers in their city');
+    }
+    assertCityAccess(req, target.assigned_city, 'area manager');
+  }
+  if (target.role_code === 'SUPER_ADMIN') {
+    throw new AppError(403, 'Cannot impersonate a Super Admin account');
+  }
+  if (target.status !== 'ACTIVE') {
+    throw new AppError(403, `Admin account is ${target.status.toLowerCase()}. Activate it before logging in.`);
+  }
+
+  const tokens = await issueTokensForUser(target, req);
+  await writeAuditLog({
+    actor: req.user,
+    action: 'SUPER_ADMIN_STAFF_LOGIN',
+    entityType: 'users',
+    entityId: target._id,
+    after: { impersonated_user_id: String(target._id), role_code: target.role_code, assigned_city: target.assigned_city || null }
+  });
+
+  res.json({
+    ...tokens,
+    user: await buildUserResponse(target._id)
+  });
 }
 
 async function getSettings(req, res) {
@@ -427,6 +647,17 @@ async function updateSettings(req, res) {
 }
 
 // --- CLIENT MANAGEMENT (3.2) ---
+const KNOWN_CLIENT_CITIES = ['Muzaffarpur', 'Lucknow', 'Kanpur', 'Delhi', 'Varanasi', 'Gurugram', 'Noida', 'Jaipur', 'Patna', 'Samastipur', 'Muzaffarnagar', 'Agra', 'Ghaziabad', 'Prayagraj'];
+
+function inferClientCity(c, cCamps) {
+  if (c.city) return c.city;
+  const campCity = cCamps.find((cm) => cm.city)?.city;
+  if (campCity) return campCity;
+  const hay = `${c.billing_address || ''} ${c.company_name || ''}`.toLowerCase();
+  const matched = KNOWN_CLIENT_CITIES.find((cityName) => hay.includes(cityName.toLowerCase()));
+  return matched || null;
+}
+
 async function listClients(req, res) {
   const { search = '', status = '' } = req.query;
   const query = {};
@@ -438,7 +669,7 @@ async function listClients(req, res) {
 
   const [clients, campaigns, activeAsn, clientUsers, invoices] = await Promise.all([
     Client.find(query).sort({ _id: -1 }).lean(),
-    Campaign.find().select('client_id status').lean(),
+    Campaign.find().select('client_id status city').lean(),
     VehicleAdAssignment.find({ status: 'ACTIVE' }).select('client_id').lean(),
     ClientUser.find().select('client_id').lean(),
     ClientInvoice.find({ status: { $ne: 'VOID' } }).select('client_id total_amount paid_amount').lean()
@@ -453,6 +684,7 @@ async function listClients(req, res) {
 
     return {
       ...serialize(c),
+      city: inferClientCity(c, cCamps),
       campaign_count: cCamps.length,
       active_campaign_count: cCamps.filter((cm) => cm.status === 'ACTIVE').length,
       active_vehicle_count: activeAsn.filter((a) => String(a.client_id) === cid).length,
@@ -471,6 +703,7 @@ async function createClient(req, res) {
     contact_person,
     mobile,
     email,
+    city,
     billing_address,
     gstin,
     logo,
@@ -488,19 +721,7 @@ async function createClient(req, res) {
   }
 
   if (initial_user && (initial_user.email || initial_user.mobile)) {
-    const dupConditions = [];
-    if (initial_user.email) {
-      dupConditions.push({ email_lower: String(initial_user.email).trim().toLowerCase() });
-    }
-    if (initial_user.mobile) {
-      dupConditions.push({ mobile: String(initial_user.mobile).trim() });
-    }
-    if (dupConditions.length > 0) {
-      const existingUser = await User.findOne({ portal: 'CLIENT', $or: dupConditions }).lean();
-      if (existingUser) {
-        throw new AppError(409, 'A Client login user with this email or mobile already exists. Please use a different Login Email/Mobile.');
-      }
-    }
+    await assertGlobalUniqueContact({ email: initial_user.email, mobile: initial_user.mobile });
   }
 
   const result = await withTransaction(async (session) => {
@@ -514,6 +735,7 @@ async function createClient(req, res) {
       contact_person: contact_person.trim(),
       mobile: mobile.trim(),
       email: email.trim(),
+      city: city ? String(city).trim() : (req.user?.assigned_city || null),
       billing_address: billing_address || null,
       gstin: gstin || null,
       logo_url: logoUrl,
@@ -709,6 +931,40 @@ async function impersonateClient(req, res) {
   });
 }
 
+async function impersonatePartner(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Partner not found');
+  const partner = await Partner.findById(id).lean();
+  if (!partner) throw new AppError(404, 'Partner not found');
+  assertCityAccess(req, partner.city, 'partner');
+
+  if (partner.approval_status === 'SUSPENDED' || partner.approval_status === 'REJECTED') {
+    throw new AppError(403, `Partner account is ${partner.approval_status.toLowerCase()}. Approve or reactivate before logging in.`);
+  }
+
+  const user = await User.findOne({ _id: partner.user_id, portal: 'PARTNER' });
+  if (!user) throw new AppError(404, 'No portal user found for this partner');
+  if (user.status === 'SUSPENDED' || user.status === 'INACTIVE') {
+    throw new AppError(403, `Partner user account is ${user.status.toLowerCase()}.`);
+  }
+
+  const tokens = await issueTokensForUser(user, req);
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_PARTNER_LOGIN',
+    entityType: 'partners',
+    entityId: partner._id,
+    partnerId: partner._id,
+    after: { impersonated_user_id: String(user._id), partner_code: partner.partner_code }
+  });
+
+  res.json({
+    ...tokens,
+    user: await buildUserResponse(user._id),
+    partner: serialize(partner)
+  });
+}
+
 async function addClientCreditsByAdmin(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Client not found');
@@ -769,6 +1025,7 @@ async function createClientUser(req, res) {
   if (!client) throw new AppError(404, 'Client not found');
 
   const result = await withTransaction(async (session) => {
+    await assertGlobalUniqueContact({ email, mobile, session });
     const userUid = await nextCode('users', 'USR', 4, session);
     const inviteToken = password ? null : crypto.randomBytes(24).toString('hex');
     const passwordHash = password ? hashPassword(password) : null;
@@ -883,19 +1140,32 @@ async function updateClientUser(req, res) {
 async function listCampaigns(req, res) {
   const { client_id, city, status, search } = req.query;
   const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
   const query = {};
   if (client_id && isValidObjectId(client_id)) query.client_id = client_id;
-  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  const scopedCityFilter = buildScopeCityFilter(req);
+  if (scopedCityFilter.city) query.city = scopedCityFilter.city;
   else if (city) query.city = buildExactCityRegex(city);
   if (status) query.status = status;
 
   const [campaigns, assignments, creatives] = await Promise.all([
     Campaign.find(query).populate('client_id', 'company_name client_code').sort({ _id: -1 }).lean(),
-    VehicleAdAssignment.find().select('campaign_id status').lean(),
+    VehicleAdAssignment.find().populate('vehicle_id', 'operating_zone').select('campaign_id vehicle_id status').lean(),
     AdCreative.find().select('campaign_id').lean()
   ]);
 
-  let result = campaigns.map((c) => {
+  const zoneCampaignIds = zoneScope
+    ? new Set(
+      assignments
+        .filter((a) => matchesZoneValue(a.vehicle_id?.operating_zone, zoneScope))
+        .map((a) => String(a.campaign_id))
+    )
+    : null;
+  const scopedCampaigns = zoneScope
+    ? campaigns.filter((c) => matchesZoneValue(c.target_areas, zoneScope) || zoneCampaignIds.has(String(c._id)))
+    : campaigns;
+
+  let result = scopedCampaigns.map((c) => {
     const cid = String(c._id);
     const cAsn = assignments.filter((a) => String(a.campaign_id) === cid);
     const running = cAsn.filter((a) => a.status === 'ACTIVE').length;
@@ -1184,11 +1454,13 @@ function sanitizePartnerForAdmin(p, includeSensitive, extra = {}) {
 async function listPartners(req, res) {
   const { approval_status, city, search } = req.query;
   const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
   const canViewPayoutDetails = req.user.role_code === 'SUPER_ADMIN' || req.user.permissions.includes('partners:payout_details');
 
   const query = {};
   if (approval_status) query.approval_status = approval_status;
-  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  const scopedCityFilter = buildScopeCityFilter(req);
+  if (scopedCityFilter.city) query.city = scopedCityFilter.city;
   else if (city) query.city = buildExactCityRegex(city);
   if (search) {
     const regex = new RegExp(String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -1197,11 +1469,18 @@ async function listPartners(req, res) {
 
   const [partners, vehicles, allTickets] = await Promise.all([
     Partner.find(query).sort({ _id: -1 }).lean(),
-    Vehicle.find().select('partner_id vehicle_code registration_number').lean(),
+    Vehicle.find().select('partner_id vehicle_code registration_number operating_zone').lean(),
     SupportTicket.find({ partner_id: { $ne: null } }).select('partner_id ticket_type status').lean()
   ]);
 
-  const result = partners.map((p) => {
+  const zonePartnerIds = zoneScope
+    ? new Set(vehicles.filter((v) => matchesZoneValue(v.operating_zone, zoneScope)).map((v) => String(v.partner_id)))
+    : null;
+  const scopedPartners = zonePartnerIds
+    ? partners.filter((p) => zonePartnerIds.has(String(p._id)))
+    : partners;
+
+  const result = scopedPartners.map((p) => {
     const pId = String(p._id);
     const pVehs = vehicles.filter((v) => String(v.partner_id) === pId);
     const pTickets = allTickets.filter((t) => String(t.partner_id) === pId);
@@ -1232,6 +1511,7 @@ async function createPartnerByAdmin(req, res) {
     vehicle_model,
     driver_photo,
     vehicle_photo,
+    vehicle_photo_2,
     payout_method = 'UPI',
     upi_id,
     bank_account_name,
@@ -1248,8 +1528,7 @@ async function createPartnerByAdmin(req, res) {
   const cleanReg = String(registration_number).toUpperCase().replace(/\s+/g, '');
 
   const created = await withTransaction(async (session) => {
-    const dup = await User.findOne({ portal: 'PARTNER', mobile: mobile.trim() }).session(session || null);
-    if (dup) throw new AppError(409, 'Partner with this mobile already exists');
+    await assertGlobalUniqueContact({ mobile: mobile.trim(), session });
     const dupVeh = await Vehicle.findOne({ registration_number: cleanReg }).session(session || null);
     if (dupVeh) throw new AppError(409, 'Vehicle registration already exists');
 
@@ -1293,17 +1572,19 @@ async function createPartnerByAdmin(req, res) {
 
     const vehicleCode = await nextCode('vehicles', 'VH', 4, session);
     const vehiclePhotoUrl = await saveBase64Asset(vehicle_photo, 'vehicles', vehicleCode);
-    const validCategory = ['E_RICKSHAW', 'TAXI_CAB'].includes(vehicle_category) ? vehicle_category : 'E_RICKSHAW';
+    const vehiclePhoto2Url = await saveBase64Asset(vehicle_photo_2, 'vehicles', `${vehicleCode}-2`);
+    const validCategory = ['E_RICKSHAW', 'TAXI_CAB', 'BIKE'].includes(vehicle_category) ? vehicle_category : 'E_RICKSHAW';
     const [vDoc] = await Vehicle.create([{
       vehicle_code: vehicleCode,
       partner_id: pDoc._id,
       registration_number: cleanReg,
       masked_identifier: `${vehicleCode} (${maskVehicleRegistration(cleanReg)})`,
       vehicle_category: validCategory,
-      vehicle_model: vehicle_model || (validCategory === 'TAXI_CAB' ? 'Taxi / Cab' : 'E-Rickshaw'),
+      vehicle_model: vehicle_model || (validCategory === 'TAXI_CAB' ? 'Taxi / Cab' : (validCategory === 'BIKE' ? 'Bike' : 'E-Rickshaw')),
       city: city.trim(),
       operating_zone: operating_zone || null,
       vehicle_photo_url: vehiclePhotoUrl,
+      vehicle_photo_2_url: vehiclePhoto2Url,
       approval_status: approvalStatus
     }], session ? { session } : {});
 
@@ -1455,9 +1736,15 @@ async function listVehicles(req, res) {
   await expireOverdueAssignments().catch(() => {});
   const { city, approval_status, ad_state, gps_state, vehicle_category, search, eligible_only } = req.query;
   const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
   const query = {};
-  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  const scopedCityFilter = buildScopeCityFilter(req);
+  if (scopedCityFilter.city) query.city = scopedCityFilter.city;
   else if (city) query.city = buildExactCityRegex(city);
+  if (zoneScope) {
+    const zoneRegex = buildZoneRegex(zoneScope);
+    if (zoneRegex) query.operating_zone = zoneRegex;
+  }
   if (approval_status) query.approval_status = approval_status;
   if (vehicle_category) query.vehicle_category = vehicle_category;
   if (eligible_only === 'true') query.approval_status = 'APPROVED';
@@ -1882,21 +2169,23 @@ async function listAssignments(req, res) {
   await expireOverdueAssignments().catch(() => {});
   const { campaign_id, client_id, vehicle_id, status, city, vehicle_category } = req.query;
   const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
   const query = {};
   if (campaign_id && isValidObjectId(campaign_id)) query.campaign_id = campaign_id;
   if (client_id && isValidObjectId(client_id)) query.client_id = client_id;
   if (vehicle_id && isValidObjectId(vehicle_id)) query.vehicle_id = vehicle_id;
   if (status) query.status = status;
-  if (cityScope) query.city = buildExactCityRegex(cityScope);
+  const scopedCityFilter = buildScopeCityFilter(req);
+  if (scopedCityFilter.city) query.city = scopedCityFilter.city;
   else if (city) query.city = buildExactCityRegex(city);
   if (vehicle_category) query.vehicle_category = vehicle_category;
 
-  const [asns, allEarnings, staleMins, unavailMins] = await Promise.all([
+  const [rawAsns, allEarnings, staleMins, unavailMins] = await Promise.all([
     VehicleAdAssignment.find(query)
       .populate('client_id', 'company_name client_code')
       .populate('campaign_id', 'name campaign_code')
       .populate('creative_id', 'title artwork_url')
-      .populate('vehicle_id', 'vehicle_code registration_number masked_identifier vehicle_category city last_gps_at physical_cover_status')
+      .populate('vehicle_id', 'vehicle_code registration_number masked_identifier vehicle_category city operating_zone last_gps_at physical_cover_status')
       .populate('partner_id', 'partner_code full_name mobile')
       .sort({ _id: -1 })
       .lean(),
@@ -1904,6 +2193,10 @@ async function listAssignments(req, res) {
     getSetting('gps_stale_minutes', 5),
     getSetting('gps_unavailable_minutes', 60)
   ]);
+
+  const asns = zoneScope
+    ? rawAsns.filter((a) => matchesZoneValue(a.vehicle_id?.operating_zone, zoneScope))
+    : rawAsns;
 
   const gpsSettings = { staleMinutes: Number(staleMins), unavailableMinutes: Number(unavailMins) };
 
@@ -2103,11 +2396,26 @@ async function getAssignmentHistory(req, res) {
 async function deleteStaff(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Staff user not found');
+  const isSuper = req.user?.role_code === 'SUPER_ADMIN';
+  const isStateAdmin = req.user?.role_code === 'STATE_ADMIN';
+  const isCityAdmin = req.user?.role_code === 'CITY_ADMIN';
+  if (!isSuper && !isStateAdmin && !isCityAdmin) {
+    throw new AppError(403, 'Insufficient permissions to delete staff');
+  }
   if (String(req.user._id) === String(id)) {
     throw new AppError(400, 'You cannot delete your own logged-in admin account');
   }
   const user = await User.findOne({ _id: id, portal: 'ADMIN' });
   if (!user) throw new AppError(404, 'Staff user not found');
+  if (isStateAdmin && !['CITY_ADMIN', 'AREA_MANAGER'].includes(user.role_code)) {
+    throw new AppError(403, 'State Admin can only delete City Admins or Area Managers');
+  }
+  if (isCityAdmin) {
+    if (user.role_code !== 'AREA_MANAGER') {
+      throw new AppError(403, 'City Admin can only delete Area Managers in their city');
+    }
+    assertCityAccess(req, user.assigned_city, 'area manager');
+  }
   if (user.role_code === 'SUPER_ADMIN') {
     const superCount = await User.countDocuments({ portal: 'ADMIN', role_code: 'SUPER_ADMIN' });
     if (superCount <= 1) throw new AppError(400, 'Cannot delete the last Super Admin account');
@@ -2316,6 +2624,7 @@ module.exports = {
   listStaff,
   createStaff,
   updateStaff,
+  impersonateStaff,
   getSettings,
   updateSettings,
   listClients,
@@ -2323,6 +2632,7 @@ module.exports = {
   getClientDetail,
   updateClient,
   impersonateClient,
+  impersonatePartner,
   addClientCreditsByAdmin,
   createClientUser,
   updateClientUser,
