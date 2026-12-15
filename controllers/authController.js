@@ -16,7 +16,8 @@ const { nextCode } = require('../utils/codes');
 const { verifyGoogleIdToken } = require('../utils/googleAuth');
 const { assertGlobalUniqueContact } = require('../utils/uniqueUser');
 const { saveBase64Asset } = require('../utils/uploads');
-const { writeAuditLog } = require('../utils/audit');
+const { writeAuditLog, createNotification } = require('../utils/audit');
+const { emitRealtimeEvent } = require('../utils/realtime');
 const { AppError } = require('../middleware/error');
 const {
   User,
@@ -645,7 +646,7 @@ async function partnerRegister(req, res) {
     bank_account_name,
     bank_account_number,
     bank_ifsc,
-    gps_consent_given = false,
+    gps_consent_given = true,
     password,
     pin
   } = req.body || {};
@@ -751,6 +752,60 @@ async function partnerRegister(req, res) {
       vehicle_code: vehicleCode,
       approval_status: 'PENDING'
     };
+  });
+
+  const cityTrim = city.trim();
+  const zoneTrim = operating_zone ? String(operating_zone).trim() : '';
+  const areaManagersInCity = await User.find({
+    portal: 'ADMIN',
+    role_code: 'AREA_MANAGER',
+    status: 'ACTIVE',
+    assigned_city: new RegExp(`^\\s*${cityTrim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i')
+  }).select('_id assigned_zone').lean();
+
+  let notifyUsers = areaManagersInCity;
+  if (zoneTrim && areaManagersInCity.length > 0) {
+    const zoneLower = zoneTrim.toLowerCase();
+    const zoneMatched = areaManagersInCity.filter((u) => {
+      const tokens = String(u.assigned_zone || '').split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+      return tokens.some((tok) => zoneLower.includes(tok) || tok.includes(zoneLower));
+    });
+    if (zoneMatched.length > 0) notifyUsers = zoneMatched;
+  }
+
+  if (notifyUsers.length === 0) {
+    notifyUsers = await User.find({
+      portal: 'ADMIN',
+      status: 'ACTIVE',
+      $or: [
+        { role_code: 'CITY_ADMIN', assigned_city: new RegExp(`^\\s*${cityTrim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i') },
+        { role_code: 'SUPER_ADMIN' }
+      ]
+    }).select('_id').lean();
+  }
+
+  await Promise.all(
+    notifyUsers.map((adm) =>
+      createNotification({
+        userId: adm._id,
+        portal: 'ADMIN',
+        title: 'New Partner Vehicle Request',
+        message: `${full_name.trim()} (${cleanReg}) requested vehicle verification in ${cityTrim}${zoneTrim ? ` (${zoneTrim})` : ''}.`,
+        entityType: 'partners',
+        entityId: result.partner_id
+      })
+    )
+  ).catch(() => {});
+
+  emitRealtimeEvent({
+    portal: 'ADMIN',
+    event: 'partner:pending',
+    payload: {
+      partner_id: result.partner_id,
+      partner_code: result.partner_code,
+      city: cityTrim,
+      operating_zone: zoneTrim || null
+    }
   });
 
   res.status(201).json({

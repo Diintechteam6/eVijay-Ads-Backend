@@ -27,6 +27,9 @@ async function listTickets(req, res) {
   const cityScope = req.user?.role_code !== 'SUPER_ADMIN' && req.user?.assigned_city
     ? String(req.user.assigned_city).trim().toLowerCase()
     : null;
+  const zoneScope = req.user?.role_code === 'AREA_MANAGER' && req.user?.assigned_zone
+    ? String(req.user.assigned_zone).trim()
+    : null;
   const query = {};
   if (status) query.status = status;
   if (ticket_type) query.ticket_type = ticket_type;
@@ -34,18 +37,28 @@ async function listTickets(req, res) {
   if (priority) query.priority = priority;
 
   const docs = await SupportTicket.find(query)
-    .populate('partner_id', 'partner_code full_name mobile city')
-    .populate('vehicle_id', 'vehicle_code registration_number city')
+    .populate('partner_id', 'partner_code full_name mobile city operating_zone')
+    .populate('vehicle_id', 'vehicle_code registration_number city operating_zone')
     .populate('client_id', 'company_name')
     .populate('assigned_to', 'name')
     .sort({ _id: -1 })
     .lean();
 
   const statusOrder = { OPEN: 1, IN_PROGRESS: 2, SCHEDULED: 3, RESOLVED: 4, CLOSED: 5 };
-  const scopedDocs = cityScope
+  const zoneTokens = zoneScope
+    ? zoneScope.split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const scopedDocs = (cityScope || zoneScope)
     ? docs.filter((t) => {
-        const ticketCity = t.vehicle_id?.city || t.partner_id?.city || '';
-        return String(ticketCity).trim().toLowerCase() === cityScope;
+        if (cityScope) {
+          const ticketCity = t.vehicle_id?.city || t.partner_id?.city || '';
+          if (String(ticketCity).trim().toLowerCase() !== cityScope) return false;
+        }
+        if (zoneScope) {
+          const ticketZone = String(t.vehicle_id?.operating_zone || t.partner_id?.operating_zone || '').toLowerCase();
+          return ticketZone && zoneTokens.some((tok) => ticketZone.includes(tok));
+        }
+        return true;
       })
     : docs;
 

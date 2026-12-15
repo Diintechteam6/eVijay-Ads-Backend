@@ -165,7 +165,24 @@ async function listAdminBroadcasts(req, res) {
     .sort({ _id: -1 })
     .lean();
 
-  res.json({ broadcasts: rows.map(serializeBroadcastForAdmin) });
+  const zoneScope = req.user?.role_code === 'AREA_MANAGER' && req.user?.assigned_zone
+    ? String(req.user.assigned_zone).trim()
+    : '';
+  const zoneTokens = zoneScope
+    ? zoneScope.split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const filteredRows = zoneScope
+    ? rows.filter((b) => {
+        const locs = Array.isArray(b.ad_locations) ? b.ad_locations : [];
+        if (locs.length === 0) return true;
+        return locs.some((loc) => {
+          const l = String(loc || '').toLowerCase();
+          return zoneTokens.some((tok) => l.includes(tok) || tok.includes(l));
+        });
+      })
+    : rows;
+
+  res.json({ broadcasts: filteredRows.map(serializeBroadcastForAdmin) });
 }
 
 async function sendBroadcastToPartners(req, res) {
@@ -185,7 +202,7 @@ async function sendBroadcastToPartners(req, res) {
   doc.broadcasted_by = req.user._id;
   await doc.save();
 
-  const partners = await Partner.find({ approval_status: { $in: ['APPROVED', 'PENDING'] } })
+  const partners = await Partner.find({ approval_status: 'APPROVED' })
     .select('user_id full_name city')
     .lean();
 
@@ -297,6 +314,9 @@ async function scheduleBroadcastInstallation(req, res) {
 }
 
 async function listPartnerBroadcasts(req, res) {
+  if (req.partner?.approval_status !== 'APPROVED') {
+    return res.json({ broadcasts: [] });
+  }
   const rows = await CampaignBroadcast.find({
     status: { $in: ['BROADCASTED', 'FILLED', 'SCHEDULED'] }
   })
@@ -341,6 +361,9 @@ async function listPartnerBroadcasts(req, res) {
 }
 
 async function acceptPartnerBroadcast(req, res) {
+  if (req.partner?.approval_status !== 'APPROVED') {
+    throw new AppError(403, 'Only verified/approved partners can accept ad offers');
+  }
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Campaign offer not found');
 

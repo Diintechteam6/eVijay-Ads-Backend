@@ -11,7 +11,7 @@ module.exports = {
   JWT_SECRET: process.env.JWT_SECRET || 'evijay-ads-dev-jwt-secret-change-in-production-2026',
   JWT_REFRESH_SECRET: process.env.JWT_REFRESH_SECRET || 'evijay-ads-dev-refresh-secret-change-in-production-2026',
   ENCRYPTION_SECRET: process.env.ENCRYPTION_SECRET || 'evijay-ads-aes256-encryption-key-2026!',
-  ACCESS_TOKEN_TTL_SECONDS: Number(process.env.ACCESS_TOKEN_TTL_SECONDS || 3600),
+  ACCESS_TOKEN_TTL_SECONDS: Number(process.env.ACCESS_TOKEN_TTL_SECONDS || 60 * 60 * 24 * 7),
   REFRESH_TOKEN_TTL_SECONDS: Number(process.env.REFRESH_TOKEN_TTL_SECONDS || 60 * 60 * 24 * 14),
   OTP_TTL_SECONDS: Number(process.env.OTP_TTL_SECONDS || 300),
   OTP_RATE_LIMIT_MAX: Number(process.env.OTP_RATE_LIMIT_MAX || 5),

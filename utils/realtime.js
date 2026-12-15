@@ -66,6 +66,7 @@ function initSocket(httpServer) {
     } else if (u.portal === 'CLIENT' && u.client_id) {
       socket.join(`client:${u.client_id}`);
     } else if (u.portal === 'PARTNER' && u.partner_id) {
+      socket.join('partner');
       socket.join(`partner:${u.partner_id}`);
     }
   });
@@ -126,8 +127,24 @@ function emitVehicleLocation({ vehicle, partner, activeAssignment, gpsFreshness,
   }
 }
 
+function emitRealtimeEvent({ portal, event, payload } = {}) {
+  if (!ioInstance || !event) return;
+  try {
+    if (portal === 'ADMIN') {
+      ioInstance.to('admin').emit(event, payload || {});
+    } else if (portal === 'PARTNER') {
+      ioInstance.to('partner').emit(event, payload || {});
+    } else {
+      ioInstance.emit(event, payload || {});
+    }
+  } catch {
+    // ignore socket broadcast errors
+  }
+}
+
 module.exports = {
   initSocket,
   getIo,
-  emitVehicleLocation
+  emitVehicleLocation,
+  emitRealtimeEvent
 };

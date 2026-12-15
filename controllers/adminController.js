@@ -13,6 +13,7 @@ const {
 } = require('../utils/gps');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog, createNotification } = require('../utils/audit');
+const { emitRealtimeEvent } = require('../utils/realtime');
 const {
   resolvePricingForVehicle,
   expireOverdueAssignments,
@@ -155,7 +156,8 @@ async function getOverview(req, res) {
     invoices,
     earnings,
     staleMins,
-    unavailMins
+    unavailMins,
+    staffUsers
   ] = await Promise.all([
     Client.find().select('status company_name').lean(),
     Partner.find(cityFilter).select('_id approval_status').lean(),
@@ -171,7 +173,10 @@ async function getOverview(req, res) {
     (cityScope || stateScope) ? Promise.resolve([]) : ClientInvoice.find({ status: { $ne: 'VOID' } }).lean(),
     (cityScope || stateScope) ? Promise.resolve([]) : PartnerEarning.find().lean(),
     getSetting('gps_stale_minutes', 5),
-    getSetting('gps_unavailable_minutes', 60)
+    getSetting('gps_unavailable_minutes', 60),
+    User.find({ portal: 'ADMIN', role_code: { $in: ['STATE_ADMIN', 'CITY_ADMIN', 'AREA_MANAGER'] } })
+      .select('role_code assigned_state assigned_city status')
+      .lean()
   ]);
 
   const scopedVehicleIdSet = new Set(vehicles.map((v) => String(v._id)));
@@ -313,7 +318,25 @@ async function getOverview(req, res) {
     campaign_name: s.campaign_id?.name
   }));
 
+  const scopedStaff = staffUsers.filter((u) => {
+    if (stateScope) {
+      const st = String(u.assigned_state || '').trim().toLowerCase();
+      if (st === stateScope.toLowerCase()) return true;
+      const stateCities = getStateCities(stateScope).map((c) => c.toLowerCase());
+      return Boolean(u.assigned_city && stateCities.includes(String(u.assigned_city).trim().toLowerCase()));
+    }
+    if (cityScope) {
+      return String(u.assigned_city || '').trim().toLowerCase() === cityScope.toLowerCase();
+    }
+    return true;
+  });
+
   res.json({
+    staff: {
+      state_admins: scopedStaff.filter((u) => u.role_code === 'STATE_ADMIN').length,
+      city_admins: scopedStaff.filter((u) => u.role_code === 'CITY_ADMIN').length,
+      area_managers: scopedStaff.filter((u) => u.role_code === 'AREA_MANAGER').length
+    },
     clients: {
       total: clients.length,
       active: activeClients,
@@ -660,6 +683,8 @@ function inferClientCity(c, cCamps) {
 
 async function listClients(req, res) {
   const { search = '', status = '' } = req.query;
+  const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
   const query = {};
   if (status) query.status = status;
   if (search) {
@@ -669,25 +694,64 @@ async function listClients(req, res) {
 
   const [clients, campaigns, activeAsn, clientUsers, invoices] = await Promise.all([
     Client.find(query).sort({ _id: -1 }).lean(),
-    Campaign.find().select('client_id status city').lean(),
-    VehicleAdAssignment.find({ status: 'ACTIVE' }).select('client_id').lean(),
+    Campaign.find().select('client_id status city target_areas').lean(),
+    VehicleAdAssignment.find({ status: 'ACTIVE' }).populate('vehicle_id', 'operating_zone city').select('client_id vehicle_id city').lean(),
     ClientUser.find().select('client_id').lean(),
     ClientInvoice.find({ status: { $ne: 'VOID' } }).select('client_id total_amount paid_amount').lean()
   ]);
 
-  const enriched = clients.map((c) => {
+  const scopedClients = (cityScope || zoneScope)
+    ? clients.filter((c) => {
+        const cid = String(c._id);
+        const cCamps = campaigns.filter((cm) => String(cm.client_id) === cid);
+        const cAsns = activeAsn.filter((a) => String(a.client_id) === cid);
+        const clientCity = inferClientCity(c, cCamps);
+        if (cityScope) {
+          const cityLower = cityScope.toLowerCase();
+          const hasCityMatch =
+            (clientCity && clientCity.toLowerCase() === cityLower) ||
+            cCamps.some((cm) => String(cm.city || '').trim().toLowerCase() === cityLower) ||
+            cAsns.some((a) => String(a.city || a.vehicle_id?.city || '').trim().toLowerCase() === cityLower);
+          if (!hasCityMatch) return false;
+        }
+        if (zoneScope) {
+          const hasZoneCamp = cCamps.some((cm) =>
+            Array.isArray(cm.target_areas)
+              ? cm.target_areas.some((area) => matchesZoneValue(area, zoneScope))
+              : matchesZoneValue(cm.target_areas, zoneScope)
+          );
+          const hasZoneAsn = cAsns.some((a) => matchesZoneValue(a.vehicle_id?.operating_zone, zoneScope));
+          return hasZoneCamp || hasZoneAsn;
+        }
+        return true;
+      })
+    : clients;
+
+  const enriched = scopedClients.map((c) => {
     const cid = String(c._id);
     const cCamps = campaigns.filter((cm) => String(cm.client_id) === cid);
+    const cActiveAsn = zoneScope
+      ? activeAsn.filter((a) => String(a.client_id) === cid && matchesZoneValue(a.vehicle_id?.operating_zone, zoneScope))
+      : activeAsn.filter((a) => String(a.client_id) === cid);
     const outstanding = invoices
       .filter((inv) => String(inv.client_id) === cid)
       .reduce((s, inv) => s + (Number(inv.total_amount) - Number(inv.paid_amount)), 0);
 
+    const clientArea = zoneScope
+      ? (cCamps.map((cm) => cm.target_areas).find((ta) => ta && matchesZoneValue(ta, zoneScope))
+        || cActiveAsn.map((a) => a.vehicle_id?.operating_zone).find((z) => z && matchesZoneValue(z, zoneScope))
+        || zoneScope)
+      : (cCamps.map((cm) => (Array.isArray(cm.target_areas) ? cm.target_areas.join(', ') : cm.target_areas)).find(Boolean)
+        || cActiveAsn.map((a) => a.vehicle_id?.operating_zone).find(Boolean)
+        || null);
+
     return {
       ...serialize(c),
       city: inferClientCity(c, cCamps),
+      area: clientArea || null,
       campaign_count: cCamps.length,
       active_campaign_count: cCamps.filter((cm) => cm.status === 'ACTIVE').length,
-      active_vehicle_count: activeAsn.filter((a) => String(a.client_id) === cid).length,
+      active_vehicle_count: cActiveAsn.length,
       user_count: clientUsers.filter((cu) => String(cu.client_id) === cid).length,
       outstanding_balance: Number(outstanding.toFixed(2))
     };
@@ -1727,6 +1791,16 @@ async function approveOrRejectPartner(req, res) {
       after: { approval_status, reason },
       session
     });
+  });
+
+  emitRealtimeEvent({
+    portal: 'PARTNER',
+    event: 'partner:approval',
+    payload: {
+      partner_id: String(existing._id),
+      user_id: String(existing.user_id),
+      approval_status
+    }
   });
 
   res.json({ partner: sanitizePartnerForAdmin(existing.toObject(), false) });
