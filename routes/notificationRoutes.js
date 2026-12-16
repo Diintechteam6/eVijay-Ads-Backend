@@ -22,4 +22,9 @@ router.post('/read-all', async (req, res) => {
   res.json({ success: true });
 });
 
+router.delete('/:id', async (req, res) => {
+  await Notification.deleteOne({ _id: req.params.id, user_id: req.user._id });
+  res.json({ success: true });
+});
+
 module.exports = router;

@@ -11,6 +11,7 @@ router.get('/ads', partnerController.getPartnerAds);
 router.post('/ad-request', partnerController.createAdRequest);
 router.get('/broadcasts', broadcastController.listPartnerBroadcasts);
 router.post('/broadcasts/:id/accept', broadcastController.acceptPartnerBroadcast);
+router.post('/broadcasts/:id/reject', broadcastController.rejectPartnerBroadcast);
 router.get('/earnings', partnerController.getPartnerEarnings);
 router.get('/withdrawals', partnerController.getPartnerWithdrawals);
 router.post('/withdrawals', partnerController.createPartnerWithdrawal);

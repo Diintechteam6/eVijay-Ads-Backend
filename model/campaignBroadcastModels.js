@@ -36,6 +36,7 @@ const campaignBroadcastSchema = new mongoose.Schema({
   broadcasted_at: { type: Date, default: null },
   broadcasted_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   acceptances: { type: [campaignBroadcastAcceptanceSchema], default: [] },
+  rejected_partner_ids: { type: [mongoose.Schema.Types.ObjectId], default: [] },
   install_date_time: { type: String, default: null },
   install_location: { type: String, default: null },
   install_notes: { type: String, default: null },

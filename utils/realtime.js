@@ -127,11 +127,15 @@ function emitVehicleLocation({ vehicle, partner, activeAssignment, gpsFreshness,
   }
 }
 
-function emitRealtimeEvent({ portal, event, payload } = {}) {
+function emitRealtimeEvent({ portal, event, payload, clientId, partnerId } = {}) {
   if (!ioInstance || !event) return;
   try {
     if (portal === 'ADMIN') {
       ioInstance.to('admin').emit(event, payload || {});
+    } else if (portal === 'CLIENT' && clientId) {
+      ioInstance.to(`client:${String(clientId)}`).emit(event, payload || {});
+    } else if (portal === 'PARTNER' && partnerId) {
+      ioInstance.to(`partner:${String(partnerId)}`).emit(event, payload || {});
     } else if (portal === 'PARTNER') {
       ioInstance.to('partner').emit(event, payload || {});
     } else {

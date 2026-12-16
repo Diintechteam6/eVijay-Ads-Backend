@@ -23,6 +23,7 @@ function serializeBroadcastForAdmin(doc) {
     client_name: doc.client_id?.company_name || '',
     client_code: doc.client_id?.client_code || '',
     accepted_count: acceptances.length,
+    rejected_count: Array.isArray(doc.rejected_partner_ids) ? doc.rejected_partner_ids.length : 0,
     slots_remaining: Math.max(0, Number(doc.vehicles_needed || 0) - acceptances.length),
     acceptances: acceptances.map((a) => ({
       id: String(a._id),
@@ -188,7 +189,12 @@ async function listAdminBroadcasts(req, res) {
 async function sendBroadcastToPartners(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Campaign request not found');
-  const { partner_daily_rate = 75 } = req.body || {};
+  const {
+    partner_daily_rate = 75,
+    install_date_time = '',
+    install_location = '',
+    install_notes = ''
+  } = req.body || {};
 
   const doc = await CampaignBroadcast.findById(id).populate('client_id', 'company_name');
   if (!doc) throw new AppError(404, 'Campaign request not found');
@@ -197,6 +203,9 @@ async function sendBroadcastToPartners(req, res) {
   }
 
   doc.partner_daily_rate = Math.max(1, Number(partner_daily_rate) || 75);
+  if (String(install_date_time || '').trim()) doc.install_date_time = String(install_date_time).trim();
+  if (String(install_location || '').trim()) doc.install_location = String(install_location).trim();
+  if (String(install_notes || '').trim()) doc.install_notes = String(install_notes).trim();
   doc.status = 'BROADCASTED';
   doc.broadcasted_at = new Date();
   doc.broadcasted_by = req.user._id;
@@ -206,13 +215,17 @@ async function sendBroadcastToPartners(req, res) {
     .select('user_id full_name city')
     .lean();
 
+  const scheduleLine = (doc.install_date_time || doc.install_location)
+    ? ` Install: ${doc.install_date_time || 'TBD'} @ ${doc.install_location || 'Hub'}.`
+    : '';
+
   await Promise.all(
     partners.map((p) =>
       createNotification({
         userId: p.user_id,
         portal: 'PARTNER',
         title: `New E-Rickshaw Ad Offer · ${doc.city}`,
-        message: `${doc.campaign_title}: ${doc.vehicles_needed} E-Rickshaws needed for ${doc.duration_days} days (₹${doc.partner_daily_rate}/day). First come, first serve!`,
+        message: `New Ad Offer for ${doc.duration_days} days (₹${doc.partner_daily_rate}/day) in ${doc.city}.${scheduleLine} Tap Accept to confirm!`,
         entityType: 'campaign_broadcasts',
         entityId: doc._id
       })
@@ -227,6 +240,17 @@ async function sendBroadcastToPartners(req, res) {
       broadcast_code: doc.broadcast_code,
       city: doc.city,
       vehicles_needed: doc.vehicles_needed
+    }
+  });
+
+  emitRealtimeEvent({
+    portal: 'CLIENT',
+    clientId: doc.client_id?._id || doc.client_id,
+    event: 'client:broadcast_update',
+    payload: {
+      broadcast_id: String(doc._id),
+      broadcast_code: doc.broadcast_code,
+      status: doc.status
     }
   });
 
@@ -297,6 +321,30 @@ async function scheduleBroadcastInstallation(req, res) {
     }
   });
 
+  emitRealtimeEvent({
+    portal: 'CLIENT',
+    clientId: doc.client_id?._id || doc.client_id,
+    event: 'client:broadcast_update',
+    payload: {
+      broadcast_id: String(doc._id),
+      broadcast_code: doc.broadcast_code,
+      status: doc.status,
+      install_date_time: doc.install_date_time,
+      install_location: doc.install_location
+    }
+  });
+
+  emitRealtimeEvent({
+    portal: 'CLIENT',
+    clientId: doc.client_id?._id || doc.client_id,
+    event: 'client:broadcast_update',
+    payload: {
+      broadcast_id: String(doc._id),
+      broadcast_code: doc.broadcast_code,
+      status: doc.status
+    }
+  });
+
   await writeAuditLog({
     actor: req.user,
     action: 'CAMPAIGN_INSTALLATION_SCHEDULED',
@@ -314,7 +362,8 @@ async function scheduleBroadcastInstallation(req, res) {
 }
 
 async function listPartnerBroadcasts(req, res) {
-  if (req.partner?.approval_status !== 'APPROVED') {
+  const partner = await Partner.findById(req.partnerId).select('_id approval_status').lean();
+  if (!partner || partner.approval_status !== 'APPROVED') {
     return res.json({ broadcasts: [] });
   }
   const rows = await CampaignBroadcast.find({
@@ -325,7 +374,7 @@ async function listPartnerBroadcasts(req, res) {
     .limit(20)
     .lean();
 
-  const partnerIdStr = String(req.partner._id);
+  const partnerIdStr = String(partner._id);
   const broadcasts = rows.map((b) => {
     const acceptances = Array.isArray(b.acceptances) ? b.acceptances : [];
     const mine = acceptances.find((a) => String(a.partner_id) === partnerIdStr) || null;
@@ -344,7 +393,11 @@ async function listPartnerBroadcasts(req, res) {
       accepted_count: acceptances.length,
       slots_remaining: slotsRemaining,
       broadcasted_at: b.broadcasted_at,
+      install_date_time: b.install_date_time || null,
+      install_location: b.install_location || null,
+      install_notes: b.install_notes || null,
       already_accepted: Boolean(mine),
+      already_rejected: Array.isArray(b.rejected_partner_ids) && b.rejected_partner_ids.some((pid) => String(pid) === partnerIdStr),
       my_acceptance: mine
         ? {
           accepted_at: mine.accepted_at,
@@ -361,33 +414,40 @@ async function listPartnerBroadcasts(req, res) {
 }
 
 async function acceptPartnerBroadcast(req, res) {
-  if (req.partner?.approval_status !== 'APPROVED') {
+  const partner = await Partner.findById(req.partnerId).lean();
+  if (!partner || partner.approval_status !== 'APPROVED') {
     throw new AppError(403, 'Only verified/approved partners can accept ad offers');
   }
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Campaign offer not found');
 
-  const primaryVehicle = await Vehicle.findOne({ partner_id: req.partner._id }).sort({ _id: 1 }).lean();
+  const primaryVehicle = await Vehicle.findOne({ partner_id: partner._id }).sort({ _id: 1 }).lean();
+
+  const existingOffer = await CampaignBroadcast.findById(id).select('install_date_time install_location install_notes').lean();
 
   const updated = await CampaignBroadcast.findOneAndUpdate(
     {
       _id: id,
       status: 'BROADCASTED',
-      'acceptances.partner_id': { $ne: req.partner._id },
+      'acceptances.partner_id': { $ne: partner._id },
       $expr: { $lt: [{ $size: '$acceptances' }, '$vehicles_needed'] }
     },
     {
       $push: {
         acceptances: {
-          partner_id: req.partner._id,
+          partner_id: partner._id,
           user_id: req.user._id,
-          partner_code: req.partner.partner_code,
-          partner_name: req.partner.full_name,
-          partner_mobile: req.partner.mobile || null,
+          partner_code: partner.partner_code,
+          partner_name: partner.full_name,
+          partner_mobile: partner.mobile || null,
           vehicle_id: primaryVehicle?._id || null,
           vehicle_code: primaryVehicle?.vehicle_code || null,
           registration_number: primaryVehicle?.registration_number || null,
-          accepted_at: new Date()
+          accepted_at: new Date(),
+          schedule_sent_at: (existingOffer?.install_date_time || existingOffer?.install_location) ? new Date() : null,
+          install_date_time: existingOffer?.install_date_time || null,
+          install_location: existingOffer?.install_location || null,
+          install_notes: existingOffer?.install_notes || null
         }
       }
     },
@@ -397,7 +457,7 @@ async function acceptPartnerBroadcast(req, res) {
   if (!updated) {
     const existing = await CampaignBroadcast.findById(id).lean();
     if (!existing) throw new AppError(404, 'Campaign offer not found');
-    const already = (existing.acceptances || []).some((a) => String(a.partner_id) === String(req.partner._id));
+    const already = (existing.acceptances || []).some((a) => String(a.partner_id) === String(partner._id));
     if (already) {
       throw new AppError(409, 'You have already accepted this campaign offer');
     }
@@ -416,7 +476,7 @@ async function acceptPartnerBroadcast(req, res) {
         userId: sa._id,
         portal: 'ADMIN',
         title: `Partner Accepted (${updated.acceptances.length}/${updated.vehicles_needed})`,
-        message: `${req.partner.full_name} (${primaryVehicle?.registration_number || req.partner.partner_code}) accepted ${updated.campaign_title}.`,
+        message: `${partner.full_name} (${primaryVehicle?.registration_number || partner.partner_code}) accepted ${updated.campaign_title}.`,
         entityType: 'campaign_broadcasts',
         entityId: updated._id
       })
@@ -443,6 +503,19 @@ async function acceptPartnerBroadcast(req, res) {
     }
   });
 
+  emitRealtimeEvent({
+    portal: 'CLIENT',
+    clientId: updated.client_id,
+    event: 'client:broadcast_update',
+    payload: {
+      broadcast_id: String(updated._id),
+      broadcast_code: updated.broadcast_code,
+      accepted_count: updated.acceptances.length,
+      vehicles_needed: updated.vehicles_needed,
+      status: updated.status
+    }
+  });
+
   res.json({
     accepted: true,
     broadcast_code: updated.broadcast_code,
@@ -452,11 +525,67 @@ async function acceptPartnerBroadcast(req, res) {
   });
 }
 
+async function rejectPartnerBroadcast(req, res) {
+  const partner = await Partner.findById(req.partnerId).select('_id approval_status').lean();
+  if (!partner || partner.approval_status !== 'APPROVED') {
+    throw new AppError(403, 'Only verified/approved partners can respond to ad offers');
+  }
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Campaign offer not found');
+
+  const updated = await CampaignBroadcast.findOneAndUpdate(
+    { _id: id, 'acceptances.partner_id': { $ne: partner._id } },
+    { $addToSet: { rejected_partner_ids: partner._id } },
+    { new: true }
+  );
+  if (!updated) throw new AppError(404, 'Campaign offer not found or already accepted');
+  res.json({ rejected: true, broadcast_code: updated.broadcast_code });
+}
+
+async function listClientBroadcasts(req, res) {
+  const rows = await CampaignBroadcast.find({ client_id: req.clientId })
+    .sort({ _id: -1 })
+    .lean();
+
+  const broadcasts = rows.map((b) => {
+    const acceptances = Array.isArray(b.acceptances) ? b.acceptances : [];
+    return {
+      id: String(b._id),
+      broadcast_code: b.broadcast_code,
+      ticket_code: b.ticket_code,
+      campaign_title: b.campaign_title,
+      city: b.city,
+      ad_locations: b.ad_locations || [],
+      vehicles_needed: b.vehicles_needed,
+      duration_days: b.duration_days,
+      total_paid_credits: b.total_paid_credits,
+      status: b.status,
+      accepted_count: acceptances.length,
+      slots_remaining: Math.max(0, Number(b.vehicles_needed || 0) - acceptances.length),
+      broadcasted_at: b.broadcasted_at,
+      scheduled_at: b.scheduled_at,
+      install_date_time: b.install_date_time || null,
+      install_location: b.install_location || null,
+      created_at: b.created_at,
+      accepted_vehicles: acceptances.map((a) => ({
+        partner_name: a.partner_name,
+        vehicle_code: a.vehicle_code,
+        registration_number: a.registration_number,
+        accepted_at: a.accepted_at
+      }))
+    };
+  });
+
+  res.json({ broadcasts });
+}
+
 module.exports = {
   bookClientCampaignAndPay,
   listAdminBroadcasts,
   sendBroadcastToPartners,
   scheduleBroadcastInstallation,
   listPartnerBroadcasts,
-  acceptPartnerBroadcast
+  acceptPartnerBroadcast,
+  rejectPartnerBroadcast,
+  listClientBroadcasts
 };
