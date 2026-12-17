@@ -40,6 +40,112 @@ const partsListingSchema = new mongoose.Schema(
 const PartsAccount = mongoose.models.PartsAccount || mongoose.model('PartsAccount', partsAccountSchema, 'parts_accounts');
 const PartsListing = mongoose.models.PartsListing || mongoose.model('PartsListing', partsListingSchema, 'e_rickshaw_parts');
 
+const SEED_SELLERS = [
+  { name: 'Ramesh Verma', mobile: '9876500001', shop_name: 'Verma EV Spares', city: 'Lucknow', area: 'Charbagh' },
+  { name: 'Suresh Sahni', mobile: '9876500002', shop_name: 'Sahni E-Rickshaw Parts', city: 'Muzaffarpur', area: 'Motijheel' },
+  { name: 'Ankit Mishra', mobile: '9876500003', shop_name: 'Mishra Auto Electric', city: 'Kanpur', area: 'Fazalganj' }
+];
+
+const CATEGORY_PHOTO_MAP = {
+  Battery: '/images/parts/battery.jpg',
+  'Motor & Controller': '/images/parts/motor-controller.jpg',
+  'Tyre & Tube': '/images/parts/tyre-tube.jpg',
+  Charger: '/images/parts/charger.jpg',
+  'Body & Canopy': '/images/parts/body-canopy.jpg',
+  'Lights & Wiring': '/images/parts/lights-wiring.jpg',
+  'Brake & Suspension': '/images/parts/brake-suspension.jpg',
+  Other: '/images/parts/other-parts.jpg'
+};
+
+const SEED_PARTS_CATALOG = [
+  { title: '48V 130Ah Lead-Acid Battery (Set of 4)', category: 'Battery', price: 24000, description: 'Price ₹21,000 - ₹28,000 · 12-month warranty' },
+  { title: '48V 100Ah Lithium-Ion Battery Pack', category: 'Battery', price: 38000, description: 'Price ₹34,000 - ₹45,000 · 3-year warranty' },
+  { title: 'Single 12V 130Ah E-Rickshaw Battery', category: 'Battery', price: 6200, description: 'Price ₹5,500 - ₹7,000 · Tubular heavy duty' },
+  { title: '1000W BLDC Motor (48V)', category: 'Motor & Controller', price: 5200, description: 'Price ₹4,500 - ₹6,200 · Copper winding' },
+  { title: '1200W Heavy Duty BLDC Motor', category: 'Motor & Controller', price: 6500, description: 'Price ₹5,800 - ₹7,500 · High torque' },
+  { title: '48V 24-Tube Controller (1000W/1200W)', category: 'Motor & Controller', price: 2400, description: 'Price ₹1,900 - ₹3,000 · Waterproof casing' },
+  { title: 'Differential / Rear Axle Gearbox Assembly', category: 'Motor & Controller', price: 4800, description: 'Price ₹4,000 - ₹5,800 · Complete gear set' },
+  { title: 'Motor Hall Sensor PCB', category: 'Motor & Controller', price: 350, description: 'Price ₹250 - ₹450 · Ready to fit' },
+  { title: '48V 18A Smart Lead-Acid Charger', category: 'Charger', price: 2200, description: 'Price ₹1,800 - ₹2,800 · Auto cut-off' },
+  { title: '48V 20A Lithium-Ion Fast Charger', category: 'Charger', price: 3800, description: 'Price ₹3,200 - ₹4,500 · Cooling fan' },
+  { title: 'DC-DC Converter (48V to 12V)', category: 'Charger', price: 550, description: 'Price ₹400 - ₹750 · For lights & horn' },
+  { title: '3.75-12 E-Rickshaw Rear Tyre (Heavy Duty)', category: 'Tyre & Tube', price: 1450, description: 'Price ₹1,200 - ₹1,750 · 6-ply nylon' },
+  { title: '3.00-12 Front Tyre', category: 'Tyre & Tube', price: 1150, description: 'Price ₹950 - ₹1,400 · High grip tread' },
+  { title: '3.75-12 / 3.00-12 Butyl Tube', category: 'Tyre & Tube', price: 280, description: 'Price ₹220 - ₹350 · Heavy duty valve' },
+  { title: '12-Inch Steel Rim / Wheel Drum', category: 'Tyre & Tube', price: 950, description: 'Price ₹800 - ₹1,200 · Rust coated' },
+  { title: 'Front Shocker / Fork Suspension Set', category: 'Brake & Suspension', price: 1650, description: 'Price ₹1,350 - ₹2,100 · Hydraulic pair' },
+  { title: 'Rear Leaf Spring (Kamani Patta Set)', category: 'Brake & Suspension', price: 1400, description: 'Price ₹1,100 - ₹1,800 · Heavy load' },
+  { title: 'Brake Shoe Set (Front / Rear)', category: 'Brake & Suspension', price: 280, description: 'Price ₹220 - ₹380 · Asbestos-free' },
+  { title: 'Accelerator Throttle Grip & Brake Cable', category: 'Brake & Suspension', price: 260, description: 'Price ₹180 - ₹350 · Smooth response' },
+  { title: 'Steering Cone Set & T-Handle', category: 'Brake & Suspension', price: 750, description: 'Price ₹600 - ₹950 · Bearing included' },
+  { title: 'Full Body Wiring Harness Kit', category: 'Lights & Wiring', price: 950, description: 'Price ₹750 - ₹1,250 · Pure copper' },
+  { title: 'LED Headlight Assembly', category: 'Lights & Wiring', price: 480, description: 'Price ₹350 - ₹650 · Bright white beam' },
+  { title: 'Rear Tail Light & Indicator Set (Pair)', category: 'Lights & Wiring', price: 420, description: 'Price ₹300 - ₹550 · 12V LED' },
+  { title: 'Digital Speedometer & Battery Meter', category: 'Lights & Wiring', price: 650, description: 'Price ₹500 - ₹850 · Voltage + km/h' },
+  { title: 'Horn, Flasher & Combination Switch Set', category: 'Lights & Wiring', price: 450, description: 'Price ₹320 - ₹600 · Complete switch kit' },
+  { title: 'Waterproof Roof Canopy / Hood', category: 'Body & Canopy', price: 1350, description: 'Price ₹1,000 - ₹1,800 · Thick tarpaulin' },
+  { title: 'Front Windshield Glass with Frame', category: 'Body & Canopy', price: 1600, description: 'Price ₹1,300 - ₹2,000 · Laminated glass' },
+  { title: 'Passenger & Driver Seat Cushion Set', category: 'Body & Canopy', price: 1850, description: 'Price ₹1,400 - ₹2,400 · High density foam' },
+  { title: 'Side Curtain / Rain Cover Set', category: 'Body & Canopy', price: 900, description: 'Price ₹700 - ₹1,200 · Transparent window' },
+  { title: 'Side Mirror Pair & Wiper Motor Kit', category: 'Body & Canopy', price: 650, description: 'Price ₹450 - ₹850 · Wide angle' },
+  { title: '63A DC MCB Cut-Off Switch', category: 'Other', price: 250, description: 'Price ₹180 - ₹350 · Overload safety' },
+  { title: 'Ignition Key Lock Set', category: 'Other', price: 280, description: 'Price ₹200 - ₹380 · 2 keys included' },
+  { title: 'Stepney Tyre Bracket / Spare Mount', category: 'Other', price: 450, description: 'Price ₹350 - ₹600 · Heavy iron clamp' }
+];
+
+let partsSeedPromise = null;
+async function ensureSeededPartsAndSellers() {
+  if (partsSeedPromise) return partsSeedPromise;
+  partsSeedPromise = (async () => {
+    const sellerPassHash = hashPassword('seller123');
+    for (const s of SEED_SELLERS) {
+      await PartsAccount.updateOne(
+        { mobile: s.mobile, role: 'SELLER' },
+        {
+          $setOnInsert: {
+            name: s.name,
+            mobile: s.mobile,
+            role: 'SELLER',
+            shop_name: s.shop_name,
+            city: s.city,
+            password_hash: sellerPassHash
+          }
+        },
+        { upsert: true }
+      );
+    }
+    const existingCount = await PartsListing.countDocuments();
+    if (existingCount < 10) {
+      const existingTitles = new Set((await PartsListing.find({}).select('title').lean()).map((d) => d.title));
+      for (let i = 0; i < SEED_PARTS_CATALOG.length; i++) {
+        const item = SEED_PARTS_CATALOG[i];
+        if (existingTitles.has(item.title)) continue;
+        const seller = SEED_SELLERS[i % SEED_SELLERS.length];
+        const partCode = await nextCode('e_rickshaw_parts', 'PRT', 4);
+        await PartsListing.create({
+          part_code: partCode,
+          title: item.title,
+          category: item.category,
+          condition: 'NEW',
+          price: item.price,
+          city: seller.city,
+          area: seller.area,
+          description: item.description,
+          photo_url: CATEGORY_PHOTO_MAP[item.category] || '/images/parts/other-parts.jpg',
+          seller_name: seller.name,
+          seller_shop: seller.shop_name,
+          seller_mobile: seller.mobile,
+          status: 'ACTIVE'
+        });
+      }
+    }
+  })().catch((err) => {
+    partsSeedPromise = null;
+    throw err;
+  });
+  return partsSeedPromise;
+}
+
 function serializeAccount(acc) {
   return {
     id: String(acc._id),
@@ -99,6 +205,7 @@ router.post('/auth/register', async (req, res) => {
 });
 
 router.post('/auth/login', async (req, res) => {
+  await ensureSeededPartsAndSellers();
   const { mobile, password, role = 'DRIVER' } = req.body || {};
   const cleanRole = role === 'SELLER' ? 'SELLER' : 'DRIVER';
   const cleanMobile = String(mobile || '').trim();
@@ -126,6 +233,7 @@ router.post('/auth/login', async (req, res) => {
 });
 
 router.get('/listings', async (req, res) => {
+  await ensureSeededPartsAndSellers();
   const { category = '', city = '', search = '', seller_mobile = '', include_sold = '' } = req.query;
   const query = {};
   if (include_sold !== '1') query.status = 'ACTIVE';
