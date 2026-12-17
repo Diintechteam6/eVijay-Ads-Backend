@@ -13,7 +13,8 @@ const ALLOWED_CATEGORIES = new Set([
   'partners',
   'clients',
   'installations',
-  'documents'
+  'documents',
+  'kyc'
 ]);
 
 const MIME_TO_EXT = {

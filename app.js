@@ -8,6 +8,7 @@ const partnerRoutes = require('./routes/partnerRoutes');
 const fileRoutes = require('./routes/fileRoutes');
 const uploadRoutes = require('./routes/uploadRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
+const partsRoutes = require('./routes/partsRoutes');
 const { isR2Configured } = require('./utils/r2');
 const { notFoundHandler, errorHandler } = require('./middleware/error');
 
@@ -46,6 +47,7 @@ function createApp() {
   app.use('/api/upload', uploadRoutes);
   app.use('/api/files', fileRoutes);
   app.use('/api/notifications', notificationRoutes);
+  app.use('/api/parts', partsRoutes);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

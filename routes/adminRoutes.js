@@ -8,8 +8,9 @@ const router = express.Router();
 
 router.use(authenticate, requirePortal('ADMIN'));
 
-// Overview
+// Overview & own profile
 router.get('/overview', requirePermission('admin:overview'), adminController.getOverview);
+router.patch('/profile', adminController.updateOwnProfile);
 
 function requireStaffManager(req, res, next) {
   const role = req.user?.role_code;
@@ -66,10 +67,12 @@ router.get('/pricing/calculate', requirePermission('assignments:read'), adminCon
 
 // Partners & vehicles
 router.get('/partners', requirePermission('partners:read'), adminController.listPartners);
+router.post('/partners/notify', requirePermission('partners:read'), adminController.sendScopedPartnerNotification);
 router.post('/partners', requirePermission('partners:approve'), adminController.createPartnerByAdmin);
 router.get('/partners/:id', requirePermission('partners:read'), adminController.getPartnerDetail);
 router.post('/partners/:id/impersonate', requirePermission('partners:read'), adminController.impersonatePartner);
 router.patch('/partners/:id/approval', requirePermission('partners:approve'), adminController.approveOrRejectPartner);
+router.patch('/partners/:id/kyc', requirePermission('partners:approve'), adminController.updatePartnerKyc);
 router.delete('/partners/:id', requirePermission('partners:approve'), adminController.deletePartner);
 
 router.get('/vehicles', requirePermission('vehicles:read'), adminController.listVehicles);

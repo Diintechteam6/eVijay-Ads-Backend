@@ -1,8 +1,17 @@
 const { withTransaction } = require('../config/db');
+const env = require('../config/env');
 const { nextCode, isValidObjectId } = require('../utils/codes');
-const { writeAuditLog, createNotification } = require('../utils/audit');
+const { writeAuditLog, createNotification, notifyScopedAdmins } = require('../utils/audit');
 const { emitRealtimeEvent } = require('../utils/realtime');
 const { AppError } = require('../middleware/error');
+const {
+  getAdminStateScope,
+  getAdminCityScope,
+  textMatchesState,
+  textMatchesCity,
+  buildScopeCityFilter,
+  assertRecordInAdminScope
+} = require('../utils/adminScope');
 const {
   User,
   Client,
@@ -22,6 +31,18 @@ function serializeBroadcastForAdmin(doc) {
     client_id: doc.client_id?._id ? String(doc.client_id._id) : String(doc.client_id),
     client_name: doc.client_id?.company_name || '',
     client_code: doc.client_id?.client_code || '',
+    client_details: doc.client_id && typeof doc.client_id === 'object' ? {
+      company_name: doc.client_id.company_name || '',
+      brand_name: doc.client_id.brand_name || '',
+      client_code: doc.client_id.client_code || '',
+      contact_name: doc.client_id.contact_person || '',
+      contact_mobile: doc.client_id.mobile || '',
+      contact_email: doc.client_id.email || '',
+      city: doc.client_id.city || '',
+      address: doc.client_id.billing_address || '',
+      business_category: doc.client_id.business_category || '',
+      gstin: doc.client_id.gstin || ''
+    } : null,
     accepted_count: acceptances.length,
     rejected_count: Array.isArray(doc.rejected_partner_ids) ? doc.rejected_partner_ids.length : 0,
     slots_remaining: Math.max(0, Number(doc.vehicles_needed || 0) - acceptances.length),
@@ -124,19 +145,14 @@ async function bookClientCampaignAndPay(req, res) {
     return { client, ticketDoc, broadcastDoc };
   });
 
-  const superAdmins = await User.find({ portal: 'ADMIN', role_code: 'SUPER_ADMIN', status: 'ACTIVE' }).select('_id').lean();
-  await Promise.all(
-    superAdmins.map((sa) =>
-      createNotification({
-        userId: sa._id,
-        portal: 'ADMIN',
-        title: 'New Paid Campaign Request',
-        message: `${result.client.company_name} paid ${cost} Credits for ${needed} E-Rickshaws in ${city} (${days} days). Ready to send to partners.`,
-        entityType: 'campaign_broadcasts',
-        entityId: result.broadcastDoc._id
-      })
-    )
-  );
+  await notifyScopedAdmins({
+    city: result.broadcastDoc.city,
+    zone: (result.broadcastDoc.ad_locations || []).join(', '),
+    title: 'New Paid Campaign Request',
+    message: `${result.client.company_name} paid ${cost} Credits for ${needed} E-Rickshaws in ${city} (${days} days). Ready to send to partners.`,
+    entityType: 'campaign_broadcasts',
+    entityId: result.broadcastDoc._id
+  });
 
   emitRealtimeEvent({
     portal: 'ADMIN',
@@ -156,13 +172,10 @@ async function bookClientCampaignAndPay(req, res) {
 }
 
 async function listAdminBroadcasts(req, res) {
-  const query = {};
-  if (req.user?.role_code !== 'SUPER_ADMIN' && req.user?.assigned_city) {
-    const escaped = String(req.user.assigned_city).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    query.city = new RegExp(`^\\s*${escaped}\\s*$`, 'i');
-  }
-  const rows = await CampaignBroadcast.find(query)
-    .populate('client_id', 'company_name client_code')
+  const stateScope = getAdminStateScope(req);
+  const cityScope = getAdminCityScope(req);
+  const rows = await CampaignBroadcast.find({})
+    .populate('client_id', 'company_name brand_name client_code contact_person mobile email city billing_address business_category gstin')
     .sort({ _id: -1 })
     .lean();
 
@@ -172,8 +185,11 @@ async function listAdminBroadcasts(req, res) {
   const zoneTokens = zoneScope
     ? zoneScope.split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
     : [];
+  const stateFilteredRows = stateScope
+    ? rows.filter((b) => textMatchesState(b.city, stateScope))
+    : (cityScope ? rows.filter((b) => textMatchesCity(b.city, cityScope)) : rows);
   const filteredRows = zoneScope
-    ? rows.filter((b) => {
+    ? stateFilteredRows.filter((b) => {
         const locs = Array.isArray(b.ad_locations) ? b.ad_locations : [];
         if (locs.length === 0) return true;
         return locs.some((loc) => {
@@ -181,7 +197,7 @@ async function listAdminBroadcasts(req, res) {
           return zoneTokens.some((tok) => l.includes(tok) || tok.includes(l));
         });
       })
-    : rows;
+    : stateFilteredRows;
 
   res.json({ broadcasts: filteredRows.map(serializeBroadcastForAdmin) });
 }
@@ -196,8 +212,10 @@ async function sendBroadcastToPartners(req, res) {
     install_notes = ''
   } = req.body || {};
 
-  const doc = await CampaignBroadcast.findById(id).populate('client_id', 'company_name');
+  const doc = await CampaignBroadcast.findById(id).populate('client_id', 'company_name brand_name');
   if (!doc) throw new AppError(404, 'Campaign request not found');
+  const broadcastZones = Array.isArray(doc.ad_locations) && doc.ad_locations.length > 0 ? doc.ad_locations.join(', ') : undefined;
+  assertRecordInAdminScope(req, doc.city, 'campaign request', broadcastZones);
   if (doc.status !== 'PENDING_BROADCAST') {
     throw new AppError(400, `Request is already in ${doc.status} state`);
   }
@@ -211,10 +229,21 @@ async function sendBroadcastToPartners(req, res) {
   doc.broadcasted_by = req.user._id;
   await doc.save();
 
-  const partners = await Partner.find({ approval_status: 'APPROVED' })
-    .select('user_id full_name city')
+  const partnerQuery = { approval_status: 'APPROVED', ...buildScopeCityFilter(req) };
+  const allApprovedPartners = await Partner.find(partnerQuery)
+    .select('user_id full_name city operating_zone')
     .lean();
+  const areaTokens = req.user?.role_code === 'AREA_MANAGER' && req.user?.assigned_zone
+    ? String(req.user.assigned_zone).split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const partners = areaTokens.length > 0
+    ? allApprovedPartners.filter((p) => {
+        const pz = String(p.operating_zone || '').trim().toLowerCase();
+        return pz && areaTokens.some((tok) => pz.includes(tok) || tok.includes(pz));
+      })
+    : allApprovedPartners;
 
+  const shopName = doc.client_id?.brand_name || doc.client_id?.company_name || 'eVijay Advertiser';
   const scheduleLine = (doc.install_date_time || doc.install_location)
     ? ` Install: ${doc.install_date_time || 'TBD'} @ ${doc.install_location || 'Hub'}.`
     : '';
@@ -224,8 +253,8 @@ async function sendBroadcastToPartners(req, res) {
       createNotification({
         userId: p.user_id,
         portal: 'PARTNER',
-        title: `New E-Rickshaw Ad Offer · ${doc.city}`,
-        message: `New Ad Offer for ${doc.duration_days} days (₹${doc.partner_daily_rate}/day) in ${doc.city}.${scheduleLine} Tap Accept to confirm!`,
+        title: `New Poster Ad · ${shopName}`,
+        message: `Shop: ${shopName} | Area: ${doc.city} | ${doc.duration_days} days (₹${doc.partner_daily_rate}/day).${scheduleLine} Interested? Call ${env.SUPPORT_PHONE} to get poster installed.`,
         entityType: 'campaign_broadcasts',
         entityId: doc._id
       })
@@ -277,8 +306,10 @@ async function scheduleBroadcastInstallation(req, res) {
     throw new AppError(400, 'Installation date/time and location are required');
   }
 
-  const doc = await CampaignBroadcast.findById(id).populate('client_id', 'company_name');
+  const doc = await CampaignBroadcast.findById(id).populate('client_id', 'company_name brand_name');
   if (!doc) throw new AppError(404, 'Campaign request not found');
+  const broadcastZones = Array.isArray(doc.ad_locations) && doc.ad_locations.length > 0 ? doc.ad_locations.join(', ') : undefined;
+  assertRecordInAdminScope(req, doc.city, 'campaign request', broadcastZones);
   if (!Array.isArray(doc.acceptances) || doc.acceptances.length === 0) {
     throw new AppError(400, 'No partners have accepted this request yet');
   }
@@ -469,19 +500,14 @@ async function acceptPartnerBroadcast(req, res) {
     await updated.save();
   }
 
-  const superAdmins = await User.find({ portal: 'ADMIN', role_code: 'SUPER_ADMIN', status: 'ACTIVE' }).select('_id').lean();
-  await Promise.all(
-    superAdmins.map((sa) =>
-      createNotification({
-        userId: sa._id,
-        portal: 'ADMIN',
-        title: `Partner Accepted (${updated.acceptances.length}/${updated.vehicles_needed})`,
-        message: `${partner.full_name} (${primaryVehicle?.registration_number || partner.partner_code}) accepted ${updated.campaign_title}.`,
-        entityType: 'campaign_broadcasts',
-        entityId: updated._id
-      })
-    )
-  );
+  await notifyScopedAdmins({
+    city: partner.city,
+    zone: partner.operating_zone || '',
+    title: `Partner Accepted (${updated.acceptances.length}/${updated.vehicles_needed})`,
+    message: `${partner.full_name} (${primaryVehicle?.registration_number || partner.partner_code}) accepted ${updated.campaign_title}.`,
+    entityType: 'campaign_broadcasts',
+    entityId: updated._id
+  });
 
   emitRealtimeEvent({
     portal: 'ADMIN',

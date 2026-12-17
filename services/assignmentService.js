@@ -99,12 +99,6 @@ async function resolvePricingForVehicle({
       ? Number(cityRow.driver_payment_per_day)
       : Number(catalogItem.default_driver_payment_per_day);
 
-    if (cityRow) {
-      if (packageType === 'MONTHLY') maxDiscountForPkg = Math.max(maxDiscountForPkg, Number(cityRow.monthly_discount_pct || 0));
-      else if (packageType === 'QUARTERLY') maxDiscountForPkg = Math.max(maxDiscountForPkg, Number(cityRow.quarterly_discount_pct || 0));
-      else if (packageType === 'HALF_YEARLY') maxDiscountForPkg = Math.max(maxDiscountForPkg, Number(cityRow.half_yearly_discount_pct || 0));
-    }
-
     baseAdvertiserPerDay += advPrice;
     baseDriverPerDay += drvPrice;
     breakdown.push({

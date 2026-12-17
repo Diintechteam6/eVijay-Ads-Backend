@@ -2,7 +2,7 @@ const { hashPassword, encryptText, maskPayoutValue } = require('../utils/crypto'
 const { nextCode, getSetting } = require('../utils/codes');
 const { computeGpsFreshness } = require('../utils/gps');
 const { saveBase64Asset } = require('../utils/uploads');
-const { writeAuditLog, createNotification } = require('../utils/audit');
+const { writeAuditLog, createNotification, notifyScopedAdmins } = require('../utils/audit');
 const { emitVehicleLocation } = require('../utils/realtime');
 const {
   getPartnerEarningsSummary,
@@ -172,22 +172,15 @@ async function createAdRequest(req, res) {
   });
 
   const ticket = serialize(ticketDoc);
-  const admins = await User.find({
-    portal: 'ADMIN',
-    role_code: { $in: ['SUPER_ADMIN', 'OPERATIONS_ADMIN'] },
-    status: 'ACTIVE'
-  }).select('_id').lean();
-
-  for (const adm of admins) {
-    await createNotification({
-      userId: adm._id,
-      portal: 'ADMIN',
-      title: 'New Partner Ad Request',
-      message: `${partner.full_name} (${partner.city}) tapped I WANT AN AD (${ticketCode}).`,
-      entityType: 'support_tickets',
-      entityId: ticket.id
-    });
-  }
+  await notifyScopedAdmins({
+    city: partner.city,
+    zone: partner.operating_zone || '',
+    extraRoles: ['OPERATIONS_ADMIN'],
+    title: 'New Partner Ad Request',
+    message: `${partner.full_name} (${partner.city}${partner.operating_zone ? ` · ${partner.operating_zone}` : ''}) tapped I WANT AN AD (${ticketCode}).`,
+    entityType: 'support_tickets',
+    entityId: ticket.id
+  });
 
   await writeAuditLog({
     actor: req.user,

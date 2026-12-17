@@ -25,50 +25,15 @@ const { computeAssignmentDayStats } = require('../services/earningsService');
 const { issueTokensForUser, buildUserResponse } = require('./authController');
 const { assertGlobalUniqueContact } = require('../utils/uniqueUser');
 const { AppError } = require('../middleware/error');
-
-const STATE_TO_CITIES = {
-  bihar: ['Muzaffarpur', 'Patna', 'Samastipur', 'Darbhanga', 'Gaya', 'Bhagalpur'],
-  'uttar pradesh': ['Lucknow', 'Kanpur', 'Varanasi', 'Noida', 'Agra', 'Muzaffarnagar', 'Ghaziabad', 'Prayagraj'],
-  delhi: ['Delhi', 'New Delhi'],
-  haryana: ['Gurugram', 'Faridabad', 'Panipat'],
-  rajasthan: ['Jaipur', 'Udaipur', 'Jodhpur']
-};
-
-function getAdminStateScope(req) {
-  if (req.user?.role_code !== 'STATE_ADMIN') return null;
-  const st = String(req.user?.assigned_state || '').trim();
-  return st || null;
-}
-
-function getStateCities(stateName) {
-  const key = String(stateName || '').trim().toLowerCase();
-  return STATE_TO_CITIES[key] || [];
-}
-
-function getAdminCityScope(req) {
-  if (req.user?.role_code === 'SUPER_ADMIN' || req.user?.role_code === 'STATE_ADMIN') return null;
-  const city = String(req.user?.assigned_city || '').trim();
-  return city || null;
-}
-
-function buildScopeCityFilter(req) {
-  const stateScope = getAdminStateScope(req);
-  if (stateScope) {
-    const cities = getStateCities(stateScope);
-    if (cities.length > 0) {
-      return { city: { $in: cities.map((c) => buildExactCityRegex(c)) } };
-    }
-    return {};
-  }
-  const cityScope = getAdminCityScope(req);
-  return cityScope ? { city: buildExactCityRegex(cityScope) } : {};
-}
-
-function getAdminZoneScope(req) {
-  if (req.user?.role_code !== 'AREA_MANAGER') return null;
-  const zone = String(req.user?.assigned_zone || '').trim();
-  return zone || null;
-}
+const {
+  getAdminStateScope,
+  getStateCities,
+  getAdminCityScope,
+  buildScopeCityFilter,
+  getAdminZoneScope,
+  buildExactCityRegex,
+  assertRecordInAdminScope
+} = require('../utils/adminScope');
 
 function buildZoneTokens(zoneStr) {
   return String(zoneStr || '')
@@ -91,27 +56,8 @@ function buildZoneRegex(zoneScope) {
   return new RegExp(escaped.join('|'), 'i');
 }
 
-function buildExactCityRegex(city) {
-  return new RegExp(`^${String(city).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-}
-
 function assertCityAccess(req, targetCity, entityLabel = 'record') {
-  const stateScope = getAdminStateScope(req);
-  if (stateScope) {
-    const allowedCities = getStateCities(stateScope);
-    if (allowedCities.length > 0 && targetCity) {
-      const normalized = String(targetCity).trim().toLowerCase();
-      if (!allowedCities.some((c) => c.toLowerCase() === normalized)) {
-        throw new AppError(403, `State Admin access is restricted to ${stateScope} (${entityLabel} belongs to ${targetCity})`);
-      }
-    }
-    return;
-  }
-  const scope = getAdminCityScope(req);
-  if (!scope) return;
-  if (!targetCity || String(targetCity).trim().toLowerCase() !== scope.toLowerCase()) {
-    throw new AppError(403, `City Admin access is restricted to ${scope} (${entityLabel} belongs to ${targetCity || 'another city'})`);
-  }
+  return assertRecordInAdminScope(req, targetCity, entityLabel);
 }
 const {
   User,
@@ -1490,6 +1436,11 @@ function sanitizePartnerForAdmin(p, includeSensitive, extra = {}) {
     operating_zone: p.operating_zone,
     driver_photo_url: p.driver_photo_url,
     identity_doc_type: p.identity_doc_type,
+    identity_doc_number: p.identity_doc_number_encrypted ? decryptText(p.identity_doc_number_encrypted) : null,
+    identity_doc_url: p.identity_doc_url || null,
+    kyc_status: p.kyc_status || 'PENDING',
+    kyc_notes: p.kyc_notes || null,
+    kyc_verified_at: p.kyc_verified_at || null,
     payout_method: p.payout_method,
     payout_masked: p.payout_masked,
     approval_status: p.approval_status,
@@ -1806,6 +1757,86 @@ async function approveOrRejectPartner(req, res) {
   res.json({ partner: sanitizePartnerForAdmin(existing.toObject(), false) });
 }
 
+async function updatePartnerKyc(req, res) {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Partner not found');
+  const {
+    identity_doc_type,
+    identity_doc_number,
+    identity_doc_url,
+    kyc_status,
+    kyc_notes
+  } = req.body || {};
+
+  const existing = await Partner.findById(id);
+  if (!existing) throw new AppError(404, 'Partner not found');
+  assertCityAccess(req, existing.city, 'partner');
+
+  if (kyc_status && !['PENDING', 'VERIFIED', 'REJECTED'].includes(kyc_status)) {
+    throw new AppError(400, 'Invalid kyc_status');
+  }
+
+  if (identity_doc_type) existing.identity_doc_type = String(identity_doc_type).trim().toUpperCase();
+  if (identity_doc_number !== undefined) {
+    const cleanNum = String(identity_doc_number || '').trim();
+    existing.identity_doc_number_encrypted = cleanNum ? encryptText(cleanNum) : null;
+  }
+  if (identity_doc_url !== undefined) {
+    existing.identity_doc_url = identity_doc_url
+      ? await saveBase64Asset(identity_doc_url, 'documents', existing.partner_code || String(existing._id))
+      : null;
+  }
+  const hasAllDocs = Boolean(existing.identity_doc_type && existing.identity_doc_number_encrypted && existing.identity_doc_url);
+  if (kyc_status === 'VERIFIED' && !hasAllDocs) {
+    throw new AppError(400, 'Document Number and KYC Document Photo are required to complete KYC');
+  }
+
+  if (kyc_status === 'REJECTED') {
+    existing.kyc_status = 'REJECTED';
+  } else if (hasAllDocs) {
+    existing.kyc_status = 'VERIFIED';
+    existing.kyc_verified_at = new Date();
+    existing.kyc_verified_by = req.user._id;
+  } else {
+    existing.kyc_status = 'PENDING';
+    existing.kyc_verified_at = null;
+    existing.kyc_verified_by = null;
+  }
+  if (kyc_notes !== undefined) {
+    existing.kyc_notes = String(kyc_notes || '').trim() || null;
+  }
+
+  await existing.save();
+
+  await writeAuditLog({
+    actor: req.user,
+    action: `PARTNER_KYC_${existing.kyc_status}`,
+    entityType: 'partners',
+    entityId: existing._id,
+    after: { kyc_status: existing.kyc_status, identity_doc_type: existing.identity_doc_type }
+  });
+
+  if (['VERIFIED', 'REJECTED'].includes(existing.kyc_status)) {
+    await createNotification({
+      userId: existing.user_id,
+      portal: 'PARTNER',
+      title: existing.kyc_status === 'VERIFIED' ? 'KYC Completed & Verified' : 'KYC Rejected',
+      message: existing.kyc_status === 'VERIFIED'
+        ? `Your ${existing.identity_doc_type} KYC is complete and verified.`
+        : `Your KYC was rejected${existing.kyc_notes ? `: ${existing.kyc_notes}` : '.'}`,
+      entityType: 'partners',
+      entityId: existing._id
+    });
+    emitRealtimeEvent({
+      portal: 'PARTNER',
+      event: 'partner:kyc_updated',
+      payload: { partner_id: String(existing._id), kyc_status: existing.kyc_status }
+    });
+  }
+
+  res.json({ partner: sanitizePartnerForAdmin(existing.toObject(), true) });
+}
+
 async function listVehicles(req, res) {
   await expireOverdueAssignments().catch(() => {});
   const { city, approval_status, ad_state, gps_state, vehicle_category, search, eligible_only } = req.query;
@@ -2094,10 +2125,7 @@ async function upsertCityPricing(req, res) {
     vehicle_category,
     ad_space,
     advertiser_price_per_day,
-    driver_payment_per_day,
-    monthly_discount_pct = 0,
-    quarterly_discount_pct = 0,
-    half_yearly_discount_pct = 0,
+    driver_payment_per_day = 0,
     status = 'ACTIVE'
   } = req.body || {};
 
@@ -2110,9 +2138,9 @@ async function upsertCityPricing(req, res) {
   }
 
   const advPrice = Number(advertiser_price_per_day);
-  const drvPrice = Number(driver_payment_per_day);
+  const drvPrice = Number(driver_payment_per_day || 0);
   if (!Number.isFinite(advPrice) || advPrice < 0 || !Number.isFinite(drvPrice) || drvPrice < 0) {
-    throw new AppError(400, 'advertiser_price_per_day and driver_payment_per_day must be valid non-negative numbers');
+    throw new AppError(400, 'advertiser_price_per_day must be a valid non-negative number');
   }
 
   const cleanCity = String(city).trim();
@@ -2130,9 +2158,9 @@ async function upsertCityPricing(req, res) {
     doc.city = cleanCity;
     doc.advertiser_price_per_day = advPrice;
     doc.driver_payment_per_day = drvPrice;
-    doc.monthly_discount_pct = Number(monthly_discount_pct || 0);
-    doc.quarterly_discount_pct = Number(quarterly_discount_pct || 0);
-    doc.half_yearly_discount_pct = Number(half_yearly_discount_pct || 0);
+    doc.monthly_discount_pct = 0;
+    doc.quarterly_discount_pct = 0;
+    doc.half_yearly_discount_pct = 0;
     doc.status = status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
     doc.updated_by = req.user._id;
     await doc.save();
@@ -2146,9 +2174,9 @@ async function upsertCityPricing(req, res) {
       ad_space: cleanSpace,
       advertiser_price_per_day: advPrice,
       driver_payment_per_day: drvPrice,
-      monthly_discount_pct: Number(monthly_discount_pct || 0),
-      quarterly_discount_pct: Number(quarterly_discount_pct || 0),
-      half_yearly_discount_pct: Number(half_yearly_discount_pct || 0),
+      monthly_discount_pct: 0,
+      quarterly_discount_pct: 0,
+      half_yearly_discount_pct: 0,
       status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
       updated_by: req.user._id
     });
@@ -2693,6 +2721,105 @@ async function deleteAssignment(req, res) {
   res.json({ deleted: true, id });
 }
 
+async function updateOwnProfile(req, res) {
+  const existing = await User.findOne({ _id: req.user._id, portal: 'ADMIN' });
+  if (!existing) throw new AppError(404, 'Admin profile not found');
+
+  const { name, email, mobile, password, avatar_url } = req.body || {};
+  if (name !== undefined) {
+    const cleanName = String(name).trim();
+    if (!cleanName) throw new AppError(400, 'Name cannot be empty');
+    existing.name = cleanName;
+  }
+  if (email !== undefined) {
+    existing.email = email ? String(email).trim() : null;
+  }
+  if (mobile !== undefined) {
+    existing.mobile = mobile ? String(mobile).trim() : null;
+  }
+  await assertGlobalUniqueContact({
+    email: existing.email,
+    mobile: existing.mobile,
+    excludeUserId: existing._id
+  });
+  if (avatar_url !== undefined) {
+    existing.avatar_url = avatar_url ? await saveBase64Asset(avatar_url, 'avatars', existing.user_uid) : null;
+  }
+  if (password && String(password).trim()) {
+    if (String(password).trim().length < 6) {
+      throw new AppError(400, 'Password must be at least 6 characters');
+    }
+    existing.password_hash = hashPassword(String(password).trim());
+  }
+  await existing.save();
+
+  res.json({ user: await buildUserResponse(existing._id) });
+}
+
+async function sendScopedPartnerNotification(req, res) {
+  const { title, message, target_city = '', target_area = '', partner_id = '' } = req.body || {};
+  const cleanTitle = String(title || '').trim();
+  const cleanMessage = String(message || '').trim();
+  if (!cleanTitle || !cleanMessage) {
+    throw new AppError(400, 'Notification title and message are required');
+  }
+
+  const scopeFilter = buildScopeCityFilter(req);
+  const query = { approval_status: 'APPROVED', ...scopeFilter };
+
+  if (partner_id) {
+    if (!isValidObjectId(partner_id)) throw new AppError(404, 'Partner not found');
+    query._id = partner_id;
+  } else if (String(target_city || '').trim()) {
+    assertCityAccess(req, target_city, 'notification target');
+    query.city = buildExactCityRegex(target_city);
+  }
+
+  const candidates = await Partner.find(query)
+    .select('user_id full_name city operating_zone')
+    .lean();
+
+  const zoneScope = getAdminZoneScope(req);
+  const requestedArea = String(target_area || '').trim();
+  const scopedPartners = candidates.filter((p) => {
+    if (zoneScope && !matchesZoneValue(p.operating_zone, zoneScope)) return false;
+    if (requestedArea && !matchesZoneValue(p.operating_zone, requestedArea)) return false;
+    return Boolean(p.user_id);
+  });
+
+  if (partner_id && scopedPartners.length === 0) {
+    throw new AppError(403, 'Partner is outside your assigned area/city/state or not approved');
+  }
+
+  await Promise.all(
+    scopedPartners.map((p) =>
+      createNotification({
+        userId: p.user_id,
+        portal: 'PARTNER',
+        title: cleanTitle,
+        message: cleanMessage,
+        entityType: 'admin_notice',
+        entityId: String(req.user._id)
+      })
+    )
+  );
+
+  emitRealtimeEvent({
+    portal: 'PARTNER',
+    event: 'partner:notification',
+    payload: { title: cleanTitle, message: cleanMessage, sent_count: scopedPartners.length }
+  });
+
+  await writeAuditLog({
+    actor: req.user,
+    action: 'ADMIN_PARTNER_NOTIFICATION_SENT',
+    entityType: 'notifications',
+    after: { title: cleanTitle, target_city: target_city || null, target_area: requestedArea || zoneScope || null, sent_count: scopedPartners.length }
+  });
+
+  res.json({ sent_count: scopedPartners.length });
+}
+
 module.exports = {
   getOverview,
   listStaff,
@@ -2726,6 +2853,7 @@ module.exports = {
   createPartnerByAdmin,
   getPartnerDetail,
   approveOrRejectPartner,
+  updatePartnerKyc,
   listVehicles,
   updateVehicleApproval,
   getVehicleGpsHistory,
@@ -2743,5 +2871,7 @@ module.exports = {
   deleteCityPricing,
   deletePartner,
   deleteVehicle,
-  deleteAssignment
+  deleteAssignment,
+  updateOwnProfile,
+  sendScopedPartnerNotification
 };

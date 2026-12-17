@@ -1,5 +1,6 @@
 const { withTransaction } = require('../config/db');
 const { nextCode, isValidObjectId } = require('../utils/codes');
+const { decryptText } = require('../utils/crypto');
 const { writeAuditLog, createNotification } = require('../utils/audit');
 const {
   syncAssignmentEarnings,
@@ -8,6 +9,16 @@ const {
   reviewWithdrawalRequest
 } = require('../services/earningsService');
 const { AppError } = require('../middleware/error');
+const {
+  getAdminStateScope,
+  getAdminCityScope,
+  getAdminZoneScope,
+  textMatchesState,
+  textMatchesCity,
+  matchesZoneValue,
+  buildScopeCityFilter,
+  assertRecordInAdminScope
+} = require('../utils/adminScope');
 const {
   SupportTicket,
   Partner,
@@ -24,12 +35,9 @@ const {
 
 async function listTickets(req, res) {
   const { status, ticket_type, category, priority } = req.query;
-  const cityScope = req.user?.role_code !== 'SUPER_ADMIN' && req.user?.assigned_city
-    ? String(req.user.assigned_city).trim().toLowerCase()
-    : null;
-  const zoneScope = req.user?.role_code === 'AREA_MANAGER' && req.user?.assigned_zone
-    ? String(req.user.assigned_zone).trim()
-    : null;
+  const stateScope = getAdminStateScope(req);
+  const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
   const query = {};
   if (status) query.status = status;
   if (ticket_type) query.ticket_type = ticket_type;
@@ -48,12 +56,11 @@ async function listTickets(req, res) {
   const zoneTokens = zoneScope
     ? zoneScope.split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
     : [];
-  const scopedDocs = (cityScope || zoneScope)
+  const scopedDocs = (stateScope || cityScope || zoneScope)
     ? docs.filter((t) => {
-        if (cityScope) {
-          const ticketCity = t.vehicle_id?.city || t.partner_id?.city || '';
-          if (String(ticketCity).trim().toLowerCase() !== cityScope) return false;
-        }
+        const ticketCity = t.vehicle_id?.city || t.partner_id?.city || '';
+        if (stateScope && !textMatchesState(ticketCity, stateScope)) return false;
+        if (cityScope && !textMatchesCity(ticketCity, cityScope)) return false;
         if (zoneScope) {
           const ticketZone = String(t.vehicle_id?.operating_zone || t.partner_id?.operating_zone || '').toLowerCase();
           return ticketZone && zoneTokens.some((tok) => ticketZone.includes(tok));
@@ -138,18 +145,12 @@ async function updateTicket(req, res) {
   const { status, priority, assigned_to, call_notes, visit_scheduled_at, resolution_notes } = req.body || {};
 
   const existing = await SupportTicket.findById(id)
-    .populate('partner_id', 'city')
-    .populate('vehicle_id', 'city');
+    .populate('partner_id', 'city operating_zone')
+    .populate('vehicle_id', 'city operating_zone');
   if (!existing) throw new AppError(404, 'Support ticket not found');
-  const cityScope = req.user?.role_code !== 'SUPER_ADMIN' && req.user?.assigned_city
-    ? String(req.user.assigned_city).trim()
-    : null;
-  if (cityScope) {
-    const ticketCity = existing.vehicle_id?.city || existing.partner_id?.city || '';
-    if (String(ticketCity).trim().toLowerCase() !== cityScope.toLowerCase()) {
-      throw new AppError(403, `City Admin access is restricted to ${cityScope}`);
-    }
-  }
+  const ticketCity = existing.vehicle_id?.city || existing.partner_id?.city || '';
+  const ticketZone = existing.vehicle_id?.operating_zone || existing.partner_id?.operating_zone || '';
+  assertRecordInAdminScope(req, ticketCity, 'support ticket', ticketZone);
   const before = serialize(existing);
 
   if (status) existing.status = status;
@@ -196,22 +197,42 @@ async function listPartnerEarnings(req, res) {
   if (assignment_id && isValidObjectId(assignment_id)) query.assignment_id = assignment_id;
   if (payout_status) query.payout_status = payout_status;
 
-  const [rows, allPartners, allEarnings] = await Promise.all([
+  const partnerScopeFilter = buildScopeCityFilter(req);
+  const zoneScope = getAdminZoneScope(req);
+  const rawScopedPartners = await Partner.find(partnerScopeFilter)
+    .select('partner_code full_name mobile city operating_zone payout_masked payout_method payout_encrypted')
+    .lean();
+  const scopedPartners = zoneScope
+    ? rawScopedPartners.filter((p) => matchesZoneValue(p.operating_zone, zoneScope))
+    : rawScopedPartners;
+  const scopedPartnerIds = scopedPartners.map((p) => p._id);
+  const hasPartnerScope = Object.keys(partnerScopeFilter).length > 0 || Boolean(zoneScope);
+  if (hasPartnerScope && !query.partner_id) {
+    query.partner_id = { $in: scopedPartnerIds };
+  }
+  const earningScopeQuery = hasPartnerScope
+    ? { partner_id: { $in: scopedPartnerIds } }
+    : {};
+
+  const [rows, allEarnings] = await Promise.all([
     PartnerEarning.find(query)
       .populate('partner_id', 'partner_code full_name payout_masked')
       .populate('vehicle_id', 'vehicle_code')
       .populate({
         path: 'assignment_id',
-        select: 'assignment_code campaign_id',
-        populate: { path: 'campaign_id', select: 'name' }
+        select: 'assignment_code campaign_id client_id',
+        populate: [
+          { path: 'campaign_id', select: 'name' },
+          { path: 'client_id', select: 'company_name brand_name' }
+        ]
       })
       .populate('payout_id', 'payout_code transaction_reference')
       .sort({ earning_date: -1, _id: -1 })
       .limit(300)
       .lean(),
-    Partner.find().select('partner_code full_name mobile payout_masked').lean(),
-    PartnerEarning.find().select('partner_id entry_type amount payout_status').lean()
+    PartnerEarning.find(earningScopeQuery).select('partner_id entry_type amount payout_status').lean()
   ]);
+  const allPartners = scopedPartners;
 
   const earnings = rows.map((e) => ({
     ...serialize(e),
@@ -222,6 +243,7 @@ async function listPartnerEarnings(req, res) {
     vehicle_code: e.vehicle_id?.vehicle_code,
     assignment_code: e.assignment_id?.assignment_code,
     campaign_name: e.assignment_id?.campaign_id?.name,
+    shop_name: e.assignment_id?.client_id?.brand_name || e.assignment_id?.client_id?.company_name || null,
     payout_code: e.payout_id?.payout_code,
     payout_reference: e.payout_id?.transaction_reference
   }));
@@ -244,7 +266,9 @@ async function listPartnerEarnings(req, res) {
         partner_code: p.partner_code,
         full_name: p.full_name,
         mobile: p.mobile,
+        payout_method: p.payout_method || 'UPI',
         payout_masked: p.payout_masked,
+        payout_account: decryptText(p.payout_encrypted) || p.payout_masked || null,
         gross_earned: Number(gross.toFixed(2)),
         pending_payout: Number(pending.toFixed(2)),
         paid_amount: Number(paid.toFixed(2))
@@ -300,12 +324,25 @@ async function adjustEarning(req, res) {
 
 async function listPayouts(req, res) {
   const docs = await PartnerPayout.find()
-    .populate('partner_id', 'partner_code full_name payout_masked')
+    .populate('partner_id', 'partner_code full_name payout_masked city operating_zone')
     .populate('processed_by', 'name')
     .sort({ _id: -1 })
     .lean();
 
-  const payouts = docs.map((p) => ({
+  const stateScope = getAdminStateScope(req);
+  const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
+  const scopedDocs = (stateScope || cityScope || zoneScope)
+    ? docs.filter((p) => {
+        const c = p.partner_id?.city || '';
+        if (stateScope && !textMatchesState(c, stateScope)) return false;
+        if (cityScope && !textMatchesCity(c, cityScope)) return false;
+        if (zoneScope && !matchesZoneValue(p.partner_id?.operating_zone, zoneScope)) return false;
+        return true;
+      })
+    : docs;
+
+  const payouts = scopedDocs.map((p) => ({
     ...serialize(p),
     partner_id: String(p.partner_id?._id || p.partner_id),
     partner_code: p.partner_id?.partner_code,
@@ -317,11 +354,15 @@ async function listPayouts(req, res) {
 }
 
 async function processPayout(req, res) {
-  const { partner_id, earning_ids, payment_method, transaction_reference, paid_at, batch_label, notes } = req.body || {};
+  const { partner_id, earning_ids, amount, payment_method, transaction_reference, paid_at, batch_label, notes } = req.body || {};
   if (!isValidObjectId(partner_id)) throw new AppError(404, 'Partner not found');
+  const partner = await Partner.findById(partner_id).select('city operating_zone').lean();
+  if (!partner) throw new AppError(404, 'Partner not found');
+  assertRecordInAdminScope(req, partner.city, 'partner', partner.operating_zone);
   const payout = await createPartnerPayout({
     partnerId: partner_id,
     earningIds: earning_ids,
+    amount,
     paymentMethod: payment_method,
     transactionReference: transaction_reference,
     paidAt: paid_at,
@@ -338,21 +379,40 @@ async function listInvoices(req, res) {
   if (client_id && isValidObjectId(client_id)) query.client_id = client_id;
   if (status) query.status = status;
 
+  const stateScope = getAdminStateScope(req);
+  const cityScope = getAdminCityScope(req);
   const [invDocs, payDocs] = await Promise.all([
     ClientInvoice.find(query)
-      .populate('client_id', 'company_name client_code gstin')
-      .populate('campaign_id', 'name campaign_code')
+      .populate('client_id', 'company_name client_code gstin city')
+      .populate('campaign_id', 'name campaign_code city')
       .sort({ _id: -1 })
       .lean(),
     ClientPayment.find()
       .populate('invoice_id', 'invoice_number')
-      .populate('client_id', 'company_name')
+      .populate('client_id', 'company_name city')
       .sort({ _id: -1 })
       .limit(100)
       .lean()
   ]);
 
-  const invoices = invDocs.map((inv) => ({
+  const scopedInvDocs = (stateScope || cityScope)
+    ? invDocs.filter((inv) => {
+        const c = inv.campaign_id?.city || inv.client_id?.city || '';
+        if (stateScope && !textMatchesState(c, stateScope)) return false;
+        if (cityScope && !textMatchesCity(c, cityScope)) return false;
+        return true;
+      })
+    : invDocs;
+  const scopedPayDocs = (stateScope || cityScope)
+    ? payDocs.filter((p) => {
+        const c = p.client_id?.city || '';
+        if (stateScope && !textMatchesState(c, stateScope)) return false;
+        if (cityScope && !textMatchesCity(c, cityScope)) return false;
+        return true;
+      })
+    : payDocs;
+
+  const invoices = scopedInvDocs.map((inv) => ({
     ...serialize(inv),
     client_id: String(inv.client_id?._id || inv.client_id),
     client_name: inv.client_id?.company_name,
@@ -364,7 +424,7 @@ async function listInvoices(req, res) {
     outstanding_balance: Number((Number(inv.total_amount) - Number(inv.paid_amount)).toFixed(2))
   }));
 
-  const receipts = payDocs.map((p) => ({
+  const receipts = scopedPayDocs.map((p) => ({
     ...serialize(p),
     invoice_number: p.invoice_id?.invoice_number,
     client_name: p.client_id?.company_name
@@ -500,18 +560,32 @@ async function listWithdrawals(req, res) {
   if (partner_id && isValidObjectId(partner_id)) query.partner_id = partner_id;
 
   const docs = await WithdrawalRequest.find(query)
-    .populate('partner_id', 'partner_code full_name mobile payout_masked payout_method')
+    .populate('partner_id', 'partner_code full_name mobile city operating_zone payout_masked payout_method payout_encrypted')
     .populate('reviewed_by', 'name')
     .sort({ _id: -1 })
     .lean();
 
-  const withdrawals = docs.map((w) => ({
+  const stateScope = getAdminStateScope(req);
+  const cityScope = getAdminCityScope(req);
+  const zoneScope = getAdminZoneScope(req);
+  const scopedDocs = (stateScope || cityScope || zoneScope)
+    ? docs.filter((w) => {
+        const c = w.partner_id?.city || '';
+        if (stateScope && !textMatchesState(c, stateScope)) return false;
+        if (cityScope && !textMatchesCity(c, cityScope)) return false;
+        if (zoneScope && !matchesZoneValue(w.partner_id?.operating_zone, zoneScope)) return false;
+        return true;
+      })
+    : docs;
+
+  const withdrawals = scopedDocs.map((w) => ({
     ...serialize(w),
     partner_id: String(w.partner_id?._id || w.partner_id),
     partner_code: w.partner_id?.partner_code,
     partner_name: w.partner_id?.full_name,
     partner_mobile: w.partner_id?.mobile,
     payout_masked: w.partner_id?.payout_masked,
+    payout_account: decryptText(w.partner_id?.payout_encrypted) || w.partner_id?.payout_masked || null,
     reviewed_by_name: w.reviewed_by?.name || null
   }));
   res.json({ withdrawals });
@@ -520,6 +594,9 @@ async function listWithdrawals(req, res) {
 async function updateWithdrawalStatus(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Withdrawal request not found');
+  const existingW = await WithdrawalRequest.findById(id).populate('partner_id', 'city operating_zone').lean();
+  if (!existingW) throw new AppError(404, 'Withdrawal request not found');
+  assertRecordInAdminScope(req, existingW.partner_id?.city, 'withdrawal request', existingW.partner_id?.operating_zone);
   const { action, payment_method, transaction_id, rejection_reason, notes } = req.body || {};
 
   const updated = await reviewWithdrawalRequest({
@@ -546,8 +623,14 @@ async function listAuditLogs(req, res) {
 async function deleteTicket(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Ticket not found');
-  const ticket = await SupportTicket.findById(id);
+  const ticket = await SupportTicket.findById(id).populate('partner_id', 'city operating_zone').populate('vehicle_id', 'city operating_zone');
   if (!ticket) throw new AppError(404, 'Ticket not found');
+  assertRecordInAdminScope(
+    req,
+    ticket.vehicle_id?.city || ticket.partner_id?.city,
+    'support ticket',
+    ticket.vehicle_id?.operating_zone || ticket.partner_id?.operating_zone
+  );
   await SupportTicket.deleteOne({ _id: id });
   await writeAuditLog({
     actor: req.user,
@@ -562,8 +645,9 @@ async function deleteTicket(req, res) {
 async function deleteWithdrawal(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Withdrawal request not found');
-  const w = await WithdrawalRequest.findById(id);
+  const w = await WithdrawalRequest.findById(id).populate('partner_id', 'city operating_zone');
   if (!w) throw new AppError(404, 'Withdrawal request not found');
+  assertRecordInAdminScope(req, w.partner_id?.city, 'withdrawal request', w.partner_id?.operating_zone);
   if (['APPROVED', 'PAID'].includes(w.status)) {
     throw new AppError(409, 'Cannot delete approved or paid withdrawal records');
   }
@@ -581,8 +665,9 @@ async function deleteWithdrawal(req, res) {
 async function deleteInvoice(req, res) {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Invoice not found');
-  const inv = await ClientInvoice.findById(id);
+  const inv = await ClientInvoice.findById(id).populate('client_id', 'city').populate('campaign_id', 'city');
   if (!inv) throw new AppError(404, 'Invoice not found');
+  assertRecordInAdminScope(req, inv.campaign_id?.city || inv.client_id?.city, 'invoice');
   if (Number(inv.paid_amount || 0) > 0) {
     throw new AppError(409, 'Cannot delete an invoice that already has recorded payments');
   }

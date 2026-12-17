@@ -1,6 +1,6 @@
 const { withTransaction } = require('../config/db');
 const { nextCode, reserveCodes } = require('../utils/codes');
-const { writeAuditLog, createNotification } = require('../utils/audit');
+const { writeAuditLog, createNotification, notifyScopedAdmins } = require('../utils/audit');
 const { AppError } = require('../middleware/error');
 const {
   VehicleAdAssignment,
@@ -295,7 +295,7 @@ async function addEarningAdjustment({ assignmentId, entryType, amount, policyNot
   return out;
 }
 
-async function createPartnerPayout({ partnerId, earningIds = [], paymentMethod, transactionReference, paidAt, batchLabel, notes, actor }) {
+async function createPartnerPayout({ partnerId, earningIds = [], amount, paymentMethod, transactionReference, paidAt, batchLabel, notes, actor }) {
   if (!paymentMethod || !transactionReference) {
     throw new AppError(400, 'payment_method and transaction_reference are required');
   }
@@ -311,7 +311,7 @@ async function createPartnerPayout({ partnerId, earningIds = [], paymentMethod, 
       query._id = { $in: earningIds };
     }
 
-    const pendingRows = await PartnerEarning.find(query).session(session || null).lean();
+    const pendingRows = await PartnerEarning.find(query).sort({ earning_date: 1, _id: 1 }).session(session || null).lean();
     if (pendingRows.length === 0) {
       throw new AppError(400, 'No pending earnings found to pay out for this partner');
     }
@@ -324,6 +324,16 @@ async function createPartnerPayout({ partnerId, earningIds = [], paymentMethod, 
       throw new AppError(400, 'Net payout amount must be greater than zero');
     }
 
+    const hasCustomAmount = amount !== undefined && amount !== null && String(amount).trim() !== '';
+    const requestedAmount = hasCustomAmount ? Number(amount) : totalAmount;
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+      throw new AppError(400, 'Pay amount must be greater than zero');
+    }
+    if (requestedAmount > totalAmount + 0.01) {
+      throw new AppError(400, `Pay amount cannot exceed pending payout (${totalAmount.toFixed(2)})`);
+    }
+
+    const payoutAmount = Number(Math.min(requestedAmount, totalAmount).toFixed(2));
     const payoutCode = await nextCode('partner_payouts', 'PAY', 4, session);
     const paidDate = paidAt ? new Date(paidAt) : new Date();
 
@@ -331,7 +341,7 @@ async function createPartnerPayout({ partnerId, earningIds = [], paymentMethod, 
       payout_code: payoutCode,
       partner_id: partner._id,
       batch_label: batchLabel || `Payout ${paidDate.toISOString().slice(0, 10)}`,
-      amount: Number(totalAmount.toFixed(2)),
+      amount: payoutAmount,
       payment_method: paymentMethod,
       transaction_reference: transactionReference.trim(),
       paid_at: paidDate,
@@ -340,11 +350,56 @@ async function createPartnerPayout({ partnerId, earningIds = [], paymentMethod, 
       processed_by: actor._id || actor.id
     }], session ? { session } : {});
 
-    await PartnerEarning.updateMany(
-      { _id: { $in: pendingRows.map((r) => r._id) } },
-      { $set: { payout_status: 'PAID', payout_id: payoutDoc._id } },
-      session ? { session } : {}
-    );
+    if (payoutAmount >= totalAmount - 0.01) {
+      await PartnerEarning.updateMany(
+        { _id: { $in: pendingRows.map((r) => r._id) } },
+        { $set: { payout_status: 'PAID', payout_id: payoutDoc._id } },
+        session ? { session } : {}
+      );
+    } else {
+      let remaining = payoutAmount;
+      const fullPaidIds = [];
+      for (const row of pendingRows) {
+        if (remaining <= 0.005) break;
+        if (row.entry_type === 'DEDUCTION') continue;
+        const rowVal = Number(row.amount);
+        if (rowVal <= remaining + 0.005) {
+          fullPaidIds.push(row._id);
+          remaining = Number((remaining - rowVal).toFixed(2));
+        } else {
+          const leftover = Number((rowVal - remaining).toFixed(2));
+          await PartnerEarning.updateOne(
+            { _id: row._id },
+            { $set: { amount: leftover } },
+            session ? { session } : {}
+          );
+          const splitCode = await nextCode('partner_earnings', 'ERN', 5, session);
+          await PartnerEarning.create([{
+            earning_code: splitCode,
+            partner_id: row.partner_id,
+            vehicle_id: row.vehicle_id,
+            assignment_id: row.assignment_id,
+            earning_date: row.earning_date,
+            entry_type: row.entry_type,
+            eligible_days: Number(row.eligible_days ?? 0),
+            rate_applied: Number(row.rate_applied ?? 0),
+            amount: remaining,
+            policy_note: `${row.policy_note || 'Earning'} (Partial Payout ${payoutCode})`,
+            payout_status: 'PAID',
+            payout_id: payoutDoc._id,
+            created_by: actor._id || actor.id
+          }], session ? { session } : {});
+          remaining = 0;
+        }
+      }
+      if (fullPaidIds.length > 0) {
+        await PartnerEarning.updateMany(
+          { _id: { $in: fullPaidIds } },
+          { $set: { payout_status: 'PAID', payout_id: payoutDoc._id } },
+          session ? { session } : {}
+        );
+      }
+    }
 
     const payout = serialize(payoutDoc);
 
@@ -440,21 +495,15 @@ async function requestPartnerWithdrawal({ partnerId, amount, payoutMethod, notes
     after: out
   });
 
-  const admins = await User.find({
-    portal: 'ADMIN',
-    role_code: { $in: ['SUPER_ADMIN', 'FINANCE_ADMIN'] },
-    status: 'ACTIVE'
-  }).select('_id').lean();
-  for (const adm of admins) {
-    await createNotification({
-      userId: adm._id,
-      portal: 'ADMIN',
-      title: 'Driver Withdrawal Request',
-      message: `${partner.full_name} requested ₹${out.amount} withdrawal (${code}).`,
-      entityType: 'withdrawal_requests',
-      entityId: out.id
-    });
-  }
+  await notifyScopedAdmins({
+    city: partner.city,
+    zone: partner.operating_zone || '',
+    extraRoles: ['FINANCE_ADMIN'],
+    title: 'Driver Withdrawal Request',
+    message: `${partner.full_name} (${partner.city}${partner.operating_zone ? ` · ${partner.operating_zone}` : ''}) requested ₹${out.amount} withdrawal (${code}).`,
+    entityType: 'withdrawal_requests',
+    entityId: out.id
+  });
 
   return { withdrawal: out, wallet: await getPartnerEarningsSummary(partnerId) };
 }
