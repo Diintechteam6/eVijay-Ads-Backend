@@ -5,7 +5,7 @@ const partnerPayoutSchema = new mongoose.Schema({
   partner_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Partner', required: true, index: true },
   batch_label: { type: String, default: null },
   amount: { type: Number, required: true },
-  payment_method: { type: String, enum: ['UPI', 'NEFT', 'IMPS', 'BANK_TRANSFER', 'CASH'], required: true },
+  payment_method: { type: String, enum: ['UPI', 'NEFT', 'IMPS', 'BANK_TRANSFER', 'CASH', 'CASHFREE'], required: true },
   transaction_reference: { type: String, required: true },
   paid_at: { type: Date, required: true },
   status: { type: String, enum: ['PROCESSING', 'PAID', 'FAILED'], default: 'PAID' },
@@ -138,6 +138,24 @@ withdrawalRequestSchema.index(
   { unique: true, partialFilterExpression: { idempotency_key: { $type: 'string' } } }
 );
 
+const cashfreeOrderSchema = new mongoose.Schema({
+  order_id: { type: String, required: true, unique: true },
+  cf_order_id: { type: String, default: null },
+  payment_session_id: { type: String, default: null },
+  purpose: { type: String, enum: ['WALLET_ADD', 'CAMPAIGN_BOOK', 'INVOICE_PAY'], required: true },
+  client_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Client', required: true, index: true },
+  invoice_id: { type: mongoose.Schema.Types.ObjectId, ref: 'ClientInvoice', default: null },
+  amount: { type: Number, required: true, min: 1 },
+  status: { type: String, enum: ['CREATED', 'PAID', 'FAILED'], default: 'CREATED' },
+  mode: { type: String, default: 'CASHFREE_PG' },
+  cf_payment_id: { type: String, default: null },
+  payment_method: { type: String, default: 'CASHFREE' },
+  booking_payload: { type: mongoose.Schema.Types.Mixed, default: null },
+  processed_at: { type: Date, default: null },
+  created_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
+});
+applySchemaOptions(cashfreeOrderSchema);
+
 module.exports = {
   PartnerPayout: mongoose.model('PartnerPayout', partnerPayoutSchema, 'partner_payouts'),
   PartnerEarning: mongoose.model('PartnerEarning', partnerEarningSchema, 'partner_earnings'),
@@ -146,5 +164,6 @@ module.exports = {
   SupportTicket: mongoose.model('SupportTicket', supportTicketSchema, 'support_tickets'),
   Notification: mongoose.model('Notification', notificationSchema, 'notifications'),
   AuditLog: mongoose.model('AuditLog', auditLogSchema, 'audit_logs'),
-  WithdrawalRequest: mongoose.model('WithdrawalRequest', withdrawalRequestSchema, 'withdrawal_requests')
+  WithdrawalRequest: mongoose.model('WithdrawalRequest', withdrawalRequestSchema, 'withdrawal_requests'),
+  CashfreeOrder: mongoose.model('CashfreeOrder', cashfreeOrderSchema, 'cashfree_orders')
 };

@@ -428,14 +428,27 @@ async function createPartnerPayout({ partnerId, earningIds = [], amount, payment
 
 async function requestPartnerWithdrawal({ partnerId, amount, payoutMethod, notes, idempotencyKey, actor }) {
   const numAmount = Number(amount);
-  if (!Number.isFinite(numAmount) || numAmount <= 0) {
-    throw new AppError(400, 'Withdrawal amount must be greater than zero');
+  if (!Number.isFinite(numAmount) || numAmount < 1000) {
+    throw new AppError(400, 'Minimum withdrawal amount is ₹1,000');
   }
 
   const partner = await Partner.findById(partnerId).lean();
   if (!partner) throw new AppError(404, 'Partner not found');
   if (partner.approval_status !== 'APPROVED') {
     throw new AppError(403, 'Partner account must be approved before requesting withdrawals');
+  }
+
+  const hasUpi = Boolean(partner.upi_id_encrypted);
+  const hasBank = Boolean(partner.bank_account_number_encrypted && partner.bank_ifsc_encrypted);
+  if (!hasUpi && !hasBank) {
+    throw new AppError(400, 'Please complete Payout KYC (Bank or UPI details) before requesting a withdrawal');
+  }
+  const requestedMethod = payoutMethod || (hasUpi ? 'UPI' : 'BANK');
+  if (requestedMethod === 'UPI' && !hasUpi) {
+    throw new AppError(400, 'UPI is not configured in your Payout KYC');
+  }
+  if (requestedMethod === 'BANK' && !hasBank) {
+    throw new AppError(400, 'Bank account is not configured in your Payout KYC');
   }
 
   if (idempotencyKey) {

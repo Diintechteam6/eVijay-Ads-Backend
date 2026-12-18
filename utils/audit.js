@@ -92,7 +92,8 @@ async function notifyScopedAdmins({
       }
       if (adm.role_code === 'AREA_MANAGER') {
         const admZoneTokens = tokenizeAreaText(adm.assigned_zone);
-        if (admZoneTokens.length > 0 && zoneTokens.length > 0) {
+        if (admZoneTokens.length > 0) {
+          if (zoneTokens.length === 0) return false;
           return admZoneTokens.some((az) => zoneTokens.some((zt) => zt.includes(az) || az.includes(zt)));
         }
       }

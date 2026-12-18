@@ -2,6 +2,7 @@ const express = require('express');
 const adminController = require('../controllers/adminController');
 const opsController = require('../controllers/adminOpsController');
 const broadcastController = require('../controllers/broadcastController');
+const cashfreeController = require('../controllers/cashfreeController');
 const { authenticate, requirePortal, requirePermission } = require('../middleware/auth');
 
 const router = express.Router();
@@ -102,8 +103,11 @@ router.post('/finance/partner-earnings/sync', requirePermission('finance:write')
 router.post('/finance/partner-earnings/adjust', requirePermission('finance:write'), opsController.adjustEarning);
 router.get('/finance/payouts', requirePermission('finance:read'), opsController.listPayouts);
 router.post('/finance/payouts', requirePermission('finance:write'), opsController.processPayout);
+router.post('/finance/payouts/cashfree', requirePermission('finance:write'), cashfreeController.executeAdminDirectCashfreePayout);
 router.get('/finance/withdrawals', requirePermission('finance:read'), opsController.listWithdrawals);
 router.patch('/finance/withdrawals/:id', requirePermission('finance:write'), opsController.updateWithdrawalStatus);
+router.post('/finance/withdrawals/:id/cashfree-payout', requirePermission('finance:write'), cashfreeController.executeAdminWithdrawalCashfreePayout);
+router.get('/finance/cashfree/config', requirePermission('finance:read'), cashfreeController.getCashfreeConfig);
 router.delete('/finance/withdrawals/:id', requirePermission('finance:write'), opsController.deleteWithdrawal);
 
 // Client invoices & payments

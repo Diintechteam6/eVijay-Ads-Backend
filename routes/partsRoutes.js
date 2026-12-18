@@ -1,9 +1,11 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const { hashPassword, verifyPassword } = require('../utils/crypto');
-const { nextCode } = require('../utils/codes');
+const { nextCode, isValidObjectId } = require('../utils/codes');
+const { createNotification } = require('../utils/audit');
+const { emitRealtimeEvent } = require('../utils/realtime');
 const { AppError } = require('../middleware/error');
-const { User, Partner } = require('../model');
+const { User, Partner, SupportTicket } = require('../model');
 
 const partsAccountSchema = new mongoose.Schema(
   {
@@ -12,6 +14,7 @@ const partsAccountSchema = new mongoose.Schema(
     role: { type: String, enum: ['DRIVER', 'SELLER'], required: true },
     shop_name: { type: String, default: null, trim: true },
     city: { type: String, default: 'Muzaffarpur', trim: true },
+    area: { type: String, default: null, trim: true },
     password_hash: { type: String, required: true }
   },
   { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } }
@@ -108,6 +111,7 @@ async function ensureSeededPartsAndSellers() {
             role: 'SELLER',
             shop_name: s.shop_name,
             city: s.city,
+            area: s.area || null,
             password_hash: sellerPassHash
           }
         },
@@ -153,7 +157,8 @@ function serializeAccount(acc) {
     mobile: acc.mobile,
     role: acc.role,
     shop_name: acc.shop_name || null,
-    city: acc.city || 'Muzaffarpur'
+    city: acc.city || 'Muzaffarpur',
+    area: acc.area || null
   };
 }
 
@@ -180,7 +185,7 @@ function serializeListing(doc) {
 const router = express.Router();
 
 router.post('/auth/register', async (req, res) => {
-  const { name, mobile, password, role = 'DRIVER', shop_name = '', city = 'Muzaffarpur' } = req.body || {};
+  const { name, mobile, password, role = 'DRIVER', shop_name = '', city = 'Muzaffarpur', area = '' } = req.body || {};
   const cleanRole = role === 'SELLER' ? 'SELLER' : 'DRIVER';
   const cleanMobile = String(mobile || '').trim();
   if (!name || !cleanMobile || !password || String(password).length < 4) {
@@ -199,6 +204,7 @@ router.post('/auth/register', async (req, res) => {
     role: cleanRole,
     shop_name: cleanRole === 'SELLER' ? String(shop_name || '').trim() || null : null,
     city: String(city || 'Muzaffarpur').trim(),
+    area: area ? String(area).trim() : null,
     password_hash: hashPassword(String(password))
   });
   res.status(201).json({ user: serializeAccount(doc) });
@@ -301,6 +307,113 @@ router.delete('/listings/:id', async (req, res) => {
   const doc = await PartsListing.findByIdAndDelete(req.params.id);
   if (!doc) throw new AppError(404, 'Part listing not found');
   res.json({ deleted: true });
+});
+
+router.get('/service-requests', async (req, res) => {
+  const { city = '', area = '' } = req.query;
+  const rows = await SupportTicket.find({
+    category: 'VEHICLE_MAINTENANCE',
+    status: { $in: ['OPEN', 'IN_PROGRESS', 'SCHEDULED', 'RESOLVED'] }
+  })
+    .populate('partner_id', 'partner_code full_name mobile city operating_zone user_id')
+    .populate('vehicle_id', 'vehicle_code registration_number city operating_zone')
+    .sort({ _id: -1 })
+    .limit(80)
+    .lean();
+
+  const cleanCity = String(city || '').trim().toLowerCase();
+  const areaTokens = String(area || '')
+    .split(/[,&/|]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const cityMatched = cleanCity
+    ? rows.filter((t) => {
+        const tc = String(t.vehicle_id?.city || t.partner_id?.city || '').trim().toLowerCase();
+        return tc && (tc === cleanCity || tc.includes(cleanCity) || cleanCity.includes(tc));
+      })
+    : rows;
+
+  const areaMatched = areaTokens.length > 0
+    ? cityMatched.filter((t) => {
+        const tz = String(t.vehicle_id?.operating_zone || t.partner_id?.operating_zone || '').trim().toLowerCase();
+        if (!tz) return true;
+        return areaTokens.some((tok) => tz.includes(tok) || tok.includes(tz));
+      })
+    : cityMatched;
+
+  const finalRows = areaMatched.length > 0 ? areaMatched : cityMatched;
+
+  res.json({
+    service_requests: finalRows.map((t) => ({
+      id: String(t._id),
+      ticket_code: t.ticket_code,
+      status: t.status,
+      priority: t.priority,
+      subject: t.subject,
+      description: t.description || null,
+      call_notes: t.call_notes || null,
+      resolution_notes: t.resolution_notes || null,
+      partner_name: t.partner_id?.full_name || 'Partner',
+      partner_code: t.partner_id?.partner_code || '',
+      partner_mobile: t.partner_id?.mobile || '',
+      city: t.vehicle_id?.city || t.partner_id?.city || '',
+      area: t.vehicle_id?.operating_zone || t.partner_id?.operating_zone || '',
+      vehicle_number: t.vehicle_id?.registration_number || '',
+      vehicle_code: t.vehicle_id?.vehicle_code || '',
+      created_at: t.created_at
+    }))
+  });
+});
+
+router.patch('/service-requests/:id', async (req, res) => {
+  const { id } = req.params;
+  if (!isValidObjectId(id)) throw new AppError(404, 'Service request not found');
+  const { status = 'IN_PROGRESS', provider_name = '', provider_shop = '', provider_mobile = '', note = '' } = req.body || {};
+  if (!['IN_PROGRESS', 'RESOLVED'].includes(status)) {
+    throw new AppError(400, 'status must be IN_PROGRESS or RESOLVED');
+  }
+
+  const doc = await SupportTicket.findById(id).populate('partner_id', 'user_id full_name');
+  if (!doc) throw new AppError(404, 'Service request not found');
+
+  const providerLabel = provider_shop ? `${provider_shop} (${provider_name || 'Service Provider'})` : (provider_name || 'Area Service Provider');
+  doc.status = status;
+  if (status === 'IN_PROGRESS') {
+    doc.call_notes = `Accepted by ${providerLabel}${provider_mobile ? ` · ${provider_mobile}` : ''}${note ? ` — ${note}` : ''}`;
+  } else {
+    doc.resolution_notes = `Completed by ${providerLabel}${note ? ` — ${note}` : ''}`;
+  }
+  await doc.save();
+
+  if (doc.partner_id?.user_id) {
+    const notifTitle = status === 'IN_PROGRESS' ? `Service Accepted · ${doc.ticket_code}` : `Service Completed · ${doc.ticket_code}`;
+    const notifMsg = `${providerLabel}${provider_mobile ? ` (${provider_mobile})` : ''} ${status === 'IN_PROGRESS' ? 'has accepted your service request and will contact you shortly.' : 'marked your service request as completed.'}`;
+    await createNotification({
+      userId: doc.partner_id.user_id,
+      portal: 'PARTNER',
+      title: notifTitle,
+      message: notifMsg,
+      entityType: 'support_tickets',
+      entityId: String(doc._id)
+    });
+    emitRealtimeEvent({
+      portal: 'PARTNER',
+      partnerId: doc.partner_id._id,
+      event: 'partner:ticket_update',
+      payload: { ticket_code: doc.ticket_code, status: doc.status, title: notifTitle, message: notifMsg }
+    });
+  }
+
+  res.json({
+    service_request: {
+      id: String(doc._id),
+      ticket_code: doc.ticket_code,
+      status: doc.status,
+      call_notes: doc.call_notes,
+      resolution_notes: doc.resolution_notes
+    }
+  });
 });
 
 module.exports = router;

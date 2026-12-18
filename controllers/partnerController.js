@@ -1,9 +1,10 @@
+const mongoose = require('mongoose');
 const { hashPassword, encryptText, maskPayoutValue } = require('../utils/crypto');
 const { nextCode, getSetting } = require('../utils/codes');
 const { computeGpsFreshness } = require('../utils/gps');
 const { saveBase64Asset } = require('../utils/uploads');
 const { writeAuditLog, createNotification, notifyScopedAdmins } = require('../utils/audit');
-const { emitVehicleLocation } = require('../utils/realtime');
+const { emitVehicleLocation, emitRealtimeEvent } = require('../utils/realtime');
 const {
   getPartnerEarningsSummary,
   syncAssignmentEarnings,
@@ -298,7 +299,7 @@ async function getPartnerProfile(req, res) {
 
   const [partner, vehicle, supportPhone, privacyNotice, defaultIntervalStr] = await Promise.all([
     Partner.findById(partnerId).select(
-      'partner_code full_name mobile alternate_mobile city operating_zone driver_photo_url identity_doc_type payout_method payout_masked approval_status approval_reason gps_consent_given gps_consent_at privacy_notice_version created_at'
+      'partner_code full_name mobile alternate_mobile city operating_zone driver_photo_url identity_doc_type kyc_status payout_method payout_masked upi_id_encrypted bank_account_number_encrypted bank_ifsc_encrypted approval_status approval_reason gps_consent_given gps_consent_at privacy_notice_version created_at'
     ).lean(),
     Vehicle.findOne({ partner_id: partnerId }).lean(),
     getSetting('support_phone', '+91-9876543210'),
@@ -306,12 +307,71 @@ async function getPartnerProfile(req, res) {
     getSetting('gps_default_interval_seconds', '30')
   ]);
 
+  let assignedAreaManager = null;
+  let assignedCityAdmin = null;
+  const partnerCity = String(vehicle?.city || partner?.city || '').trim();
+  const partnerZone = String(vehicle?.operating_zone || partner?.operating_zone || '').trim();
+  if (partnerCity) {
+    const escapedCity = partnerCity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const cityAdmins = await User.find({
+      portal: 'ADMIN',
+      status: 'ACTIVE',
+      role_code: { $in: ['AREA_MANAGER', 'CITY_ADMIN'] },
+      assigned_city: new RegExp(`^\\s*${escapedCity}\\s*$`, 'i')
+    })
+      .select('name mobile role_code assigned_city assigned_zone')
+      .lean();
+
+    const cityAdminDoc = cityAdmins.find((u) => u.role_code === 'CITY_ADMIN');
+    if (cityAdminDoc) {
+      assignedCityAdmin = {
+        name: cityAdminDoc.name,
+        mobile: cityAdminDoc.mobile || null,
+        assigned_city: cityAdminDoc.assigned_city || partnerCity
+      };
+    }
+
+    const zoneTokens = partnerZone
+      ? partnerZone.split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : [];
+    const areaManagers = cityAdmins.filter((u) => u.role_code === 'AREA_MANAGER');
+    const matchedAreaMgr = zoneTokens.length > 0
+      ? areaManagers.find((u) => {
+          const az = String(u.assigned_zone || '').toLowerCase();
+          return az && zoneTokens.some((tok) => az.includes(tok) || tok.includes(az));
+        })
+      : null;
+    if (matchedAreaMgr) {
+      assignedAreaManager = {
+        name: matchedAreaMgr.name,
+        mobile: matchedAreaMgr.mobile || null,
+        assigned_city: matchedAreaMgr.assigned_city || partnerCity,
+        assigned_zone: matchedAreaMgr.assigned_zone || ''
+      };
+    }
+  }
+
+  const serializedPartner = serialize(partner);
+  const hasUpi = Boolean(partner?.upi_id_encrypted);
+  const hasBank = Boolean(partner?.bank_account_number_encrypted && partner?.bank_ifsc_encrypted);
+  delete serializedPartner.upi_id_encrypted;
+  delete serializedPartner.bank_account_number_encrypted;
+  delete serializedPartner.bank_ifsc_encrypted;
+  serializedPartner.has_upi = hasUpi;
+  serializedPartner.has_bank = hasBank;
+  serializedPartner.available_payout_methods = [
+    ...(hasUpi ? ['UPI'] : []),
+    ...(hasBank ? ['BANK'] : [])
+  ];
+
   res.json({
-    partner: serialize(partner),
+    partner: serializedPartner,
     vehicle: vehicle ? {
       ...serialize(vehicle),
       gps_freshness: await computeGpsFreshness(vehicle.last_gps_at)
     } : null,
+    assigned_area_manager: assignedAreaManager,
+    assigned_city_admin: assignedCityAdmin,
     support_phone: supportPhone,
     privacy_notice: privacyNotice,
     gps_config: {
@@ -325,6 +385,7 @@ async function updatePartnerProfile(req, res) {
   const partnerId = req.partnerId;
   const {
     alternate_mobile,
+    city,
     operating_zone,
     payout_method,
     upi_id,
@@ -340,7 +401,8 @@ async function updatePartnerProfile(req, res) {
 
   if (driver_photo) existing.driver_photo_url = await saveBase64Asset(driver_photo, 'partners', existing.partner_code);
   if (alternate_mobile !== undefined) existing.alternate_mobile = alternate_mobile;
-  if (operating_zone !== undefined) existing.operating_zone = operating_zone;
+  if (city !== undefined && String(city).trim()) existing.city = String(city).trim();
+  if (operating_zone !== undefined) existing.operating_zone = operating_zone ? String(operating_zone).trim() : '';
 
   const method = payout_method || existing.payout_method;
   existing.payout_method = method;
@@ -352,6 +414,25 @@ async function updatePartnerProfile(req, res) {
     existing.payout_masked = maskPayoutValue(method, upi_id, bank_account_number);
   }
   await existing.save();
+
+  if (city !== undefined || operating_zone !== undefined) {
+    const vPatch = {};
+    if (city !== undefined && String(city).trim()) vPatch.city = String(city).trim();
+    if (operating_zone !== undefined) vPatch.operating_zone = operating_zone ? String(operating_zone).trim() : '';
+    if (Object.keys(vPatch).length > 0) {
+      await Vehicle.updateMany({ partner_id: partnerId }, { $set: vPatch });
+    }
+    if (existing.approval_status === 'PENDING') {
+      await notifyScopedAdmins({
+        city: existing.city,
+        zone: existing.operating_zone || '',
+        title: `Partner Approval Pending · ${existing.partner_code}`,
+        message: `${existing.full_name} (${existing.city}${existing.operating_zone ? ` · ${existing.operating_zone}` : ''}) is waiting for approval.`,
+        entityType: 'partners',
+        entityId: String(existing._id)
+      });
+    }
+  }
 
   if (pin) {
     await User.updateOne({ _id: req.user._id }, { $set: { pin_hash: hashPassword(String(pin)) } });
@@ -492,7 +573,10 @@ async function createPartnerTicket(req, res) {
   if (!subject) throw new AppError(400, 'Subject / summary is required');
 
   const partnerId = req.partnerId;
-  const vehicle = await Vehicle.findOne({ partner_id: partnerId }).select('_id').lean();
+  const [partner, vehicle] = await Promise.all([
+    Partner.findById(partnerId).select('full_name mobile city operating_zone').lean(),
+    Vehicle.findOne({ partner_id: partnerId }).select('_id vehicle_code registration_number city operating_zone').lean()
+  ]);
   const activeAssignment = vehicle
     ? await VehicleAdAssignment.findOne({ vehicle_id: vehicle._id, status: { $in: ['ACTIVE', 'PAUSED'] } }).select('_id').lean()
     : null;
@@ -514,15 +598,83 @@ async function createPartnerTicket(req, res) {
   });
 
   const ticket = serialize(doc);
+  let providersNotified = 0;
+  const reqCity = String(vehicle?.city || partner?.city || '').trim();
+  const reqZone = String(vehicle?.operating_zone || partner?.operating_zone || '').trim();
+
+  if (category === 'VEHICLE_MAINTENANCE') {
+    const PartsAccountModel = mongoose.models.PartsAccount;
+    if (PartsAccountModel && reqCity) {
+      const escapedCity = reqCity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const citySellers = await PartsAccountModel.find({
+        role: 'SELLER',
+        city: new RegExp(`^\\s*${escapedCity}\\s*$`, 'i')
+      }).select('_id name shop_name city area').lean();
+
+      const zoneTokens = reqZone
+        ? reqZone.split(/[,&/|]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
+        : [];
+      const areaSellers = zoneTokens.length > 0
+        ? citySellers.filter((s) => {
+            const sa = String(s.area || '').trim().toLowerCase();
+            return sa && zoneTokens.some((tok) => sa.includes(tok) || tok.includes(sa));
+          })
+        : citySellers;
+      const targetSellers = areaSellers.length > 0 ? areaSellers : citySellers;
+      providersNotified = targetSellers.length;
+
+      const partnerLabel = `${partner?.full_name || 'Partner'}${vehicle?.registration_number ? ` (${vehicle.registration_number})` : ''}`;
+      const locationLabel = `${reqCity}${reqZone ? ` · ${reqZone}` : ''}`;
+
+      await Promise.all(
+        targetSellers.map((seller) =>
+          createNotification({
+            userId: seller._id,
+            portal: 'PARTS',
+            title: `Service Needed · ${locationLabel}`,
+            message: `${partnerLabel} needs service: ${subject.trim()}. Contact: ${partner?.mobile || 'N/A'}`,
+            entityType: 'support_tickets',
+            entityId: ticket.id
+          })
+        )
+      );
+
+      emitRealtimeEvent({
+        portal: 'PARTS',
+        event: 'parts:service_request',
+        payload: {
+          ticket_id: ticket.id,
+          ticket_code: ticket.ticket_code,
+          city: reqCity,
+          area: reqZone,
+          partner_name: partner?.full_name || 'Partner',
+          partner_mobile: partner?.mobile || '',
+          vehicle_number: vehicle?.registration_number || '',
+          subject: subject.trim()
+        }
+      });
+    }
+  }
+
+  await notifyScopedAdmins({
+    city: reqCity,
+    zone: reqZone,
+    extraRoles: ['SUPPORT_STAFF'],
+    title: category === 'VEHICLE_MAINTENANCE' ? `Service Request ${ticket.ticket_code}` : `Partner Ticket ${ticket.ticket_code}`,
+    message: `${partner?.full_name || 'Partner'} (${reqCity}${reqZone ? `, ${reqZone}` : ''}): ${subject.trim()}`,
+    entityType: 'support_tickets',
+    entityId: ticket.id
+  });
+
   await writeAuditLog({
     actor: req.user,
     action: 'PARTNER_TICKET_CREATED',
     entityType: 'support_tickets',
     entityId: ticket.id,
-    after: ticket
+    after: { ...ticket, providers_notified: providersNotified }
   });
 
-  res.status(201).json({ ticket });
+  res.status(201).json({ ticket, providers_notified: providersNotified });
 }
 
 async function listMarketplaceListings(req, res) {

@@ -28,5 +28,11 @@ module.exports = {
   R2_ACCESS_KEY_ID: (process.env.R2_ACCESS_KEY_ID || '').trim(),
   R2_SECRET_ACCESS_KEY: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
   R2_BUCKET_NAME: (process.env.R2_BUCKET_NAME || '').trim(),
-  R2_PUBLIC_URL: (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '')
+  R2_PUBLIC_URL: (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, ''),
+  CASHFREE_APP_ID: (process.env.CASHFREE_APP_ID || '').trim(),
+  CASHFREE_SECRET_KEY: (process.env.CASHFREE_SECRET_KEY || '').trim(),
+  CASHFREE_ENV: (process.env.CASHFREE_ENV || 'sandbox').trim().toLowerCase() === 'production' ? 'production' : 'sandbox',
+  CASHFREE_API_VERSION: (process.env.CASHFREE_API_VERSION || '2023-08-01').trim(),
+  CASHFREE_PAYOUT_CLIENT_ID: (process.env.CASHFREE_PAYOUT_CLIENT_ID || '').trim(),
+  CASHFREE_PAYOUT_CLIENT_SECRET: (process.env.CASHFREE_PAYOUT_CLIENT_SECRET || '').trim()
 };

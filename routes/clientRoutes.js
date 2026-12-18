@@ -1,6 +1,7 @@
 const express = require('express');
 const clientController = require('../controllers/clientController');
 const broadcastController = require('../controllers/broadcastController');
+const cashfreeController = require('../controllers/cashfreeController');
 const { authenticate, requirePortal, requireClientTenant } = require('../middleware/auth');
 
 const router = express.Router();
@@ -22,5 +23,8 @@ router.get('/broadcasts', broadcastController.listClientBroadcasts);
 router.get('/credits', clientController.getClientCredits);
 router.post('/credits/add', clientController.addClientAmount);
 router.post('/credits/convert', clientController.convertClientCredits);
+router.get('/cashfree/config', cashfreeController.getCashfreeConfig);
+router.post('/cashfree/order', cashfreeController.createClientCashfreeOrder);
+router.post('/cashfree/verify', cashfreeController.verifyClientCashfreeOrder);
 
 module.exports = router;

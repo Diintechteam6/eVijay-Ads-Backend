@@ -56,8 +56,8 @@ function buildZoneRegex(zoneScope) {
   return new RegExp(escaped.join('|'), 'i');
 }
 
-function assertCityAccess(req, targetCity, entityLabel = 'record') {
-  return assertRecordInAdminScope(req, targetCity, entityLabel);
+function assertCityAccess(req, targetCity, entityLabel = 'record', targetZone = undefined) {
+  return assertRecordInAdminScope(req, targetCity, entityLabel, targetZone);
 }
 const {
   User,
@@ -1491,8 +1491,8 @@ async function listPartners(req, res) {
   const zonePartnerIds = zoneScope
     ? new Set(vehicles.filter((v) => matchesZoneValue(v.operating_zone, zoneScope)).map((v) => String(v.partner_id)))
     : null;
-  const scopedPartners = zonePartnerIds
-    ? partners.filter((p) => zonePartnerIds.has(String(p._id)))
+  const scopedPartners = zoneScope
+    ? partners.filter((p) => matchesZoneValue(p.operating_zone, zoneScope) || zonePartnerIds.has(String(p._id)))
     : partners;
 
   const result = scopedPartners.map((p) => {
@@ -1628,7 +1628,7 @@ async function getPartnerDetail(req, res) {
 
   const p = await Partner.findById(id).lean();
   if (!p) throw new AppError(404, 'Partner not found');
-  assertCityAccess(req, p.city, 'partner');
+  assertCityAccess(req, p.city, 'partner', p.operating_zone || '');
 
   const [vehs, asns, earnings, payouts, tickets, staleMins, unavailMins] = await Promise.all([
     Vehicle.find({ partner_id: id }).lean(),
@@ -1694,7 +1694,7 @@ async function approveOrRejectPartner(req, res) {
 
   const existing = await Partner.findById(id);
   if (!existing) throw new AppError(404, 'Partner not found');
-  assertCityAccess(req, existing.city, 'partner');
+  assertCityAccess(req, existing.city, 'partner', existing.operating_zone || '');
   const oldStatus = existing.approval_status;
 
   await withTransaction(async (session) => {
@@ -1770,7 +1770,7 @@ async function updatePartnerKyc(req, res) {
 
   const existing = await Partner.findById(id);
   if (!existing) throw new AppError(404, 'Partner not found');
-  assertCityAccess(req, existing.city, 'partner');
+  assertCityAccess(req, existing.city, 'partner', existing.operating_zone || '');
 
   if (kyc_status && !['PENDING', 'VERIFIED', 'REJECTED'].includes(kyc_status)) {
     throw new AppError(400, 'Invalid kyc_status');
@@ -2639,7 +2639,7 @@ async function deletePartner(req, res) {
   if (!isValidObjectId(id)) throw new AppError(404, 'Partner not found');
   const partner = await Partner.findById(id);
   if (!partner) throw new AppError(404, 'Partner not found');
-  assertCityAccess(req, partner.city, 'partner');
+  assertCityAccess(req, partner.city, 'partner', partner.operating_zone || '');
 
   const activeAds = await VehicleAdAssignment.countDocuments({
     partner_id: id,

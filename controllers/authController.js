@@ -197,7 +197,7 @@ async function adminLogin(req, res) {
 
   const user = await findUserByIdentifier('ADMIN', loginId);
   if (!user || !verifyPassword(password, user.password_hash)) {
-    throw new AppError(401, 'Invalid admin credentials');
+    throw new AppError(401, 'Invalid email or password');
   }
   if (user.status !== 'ACTIVE') {
     throw new AppError(403, `Admin account is ${user.status.toLowerCase()}`);
@@ -289,7 +289,7 @@ async function clientLogin(req, res) {
 
   const user = await findUserByIdentifier('CLIENT', loginId);
   if (!user || !verifyPassword(password, user.password_hash)) {
-    throw new AppError(401, 'Invalid client login credentials');
+    throw new AppError(401, 'Invalid email or password');
   }
   if (user.status !== 'ACTIVE') {
     throw new AppError(403, `Client user account is ${user.status.toLowerCase()}`);

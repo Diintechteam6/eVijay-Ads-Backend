@@ -10,6 +10,7 @@ const uploadRoutes = require('./routes/uploadRoutes');
 const notificationRoutes = require('./routes/notificationRoutes');
 const partsRoutes = require('./routes/partsRoutes');
 const { isR2Configured } = require('./utils/r2');
+const { CityAdPricing, AdSpaceCatalog, Vehicle, Campaign } = require('./model');
 const { notFoundHandler, errorHandler } = require('./middleware/error');
 
 function createApp() {
@@ -37,6 +38,55 @@ function createApp() {
       engine: 'MongoDB (Mongoose)',
       storage: isR2Configured() ? 'Cloudflare R2' : 'Local Disk (R2 env pending)',
       timestamp: new Date().toISOString()
+    });
+  });
+
+  app.get('/api/public/pricing', async (_req, res) => {
+    const [cityPricing, adSpaces, approvedVehicles, activeCampaigns] = await Promise.all([
+      CityAdPricing.find({ status: 'ACTIVE' })
+        .select('city vehicle_category ad_space advertiser_price_per_day')
+        .sort({ city: 1 })
+        .lean(),
+      AdSpaceCatalog.find({ is_active: true })
+        .select('vehicle_category name default_advertiser_price_per_day')
+        .lean(),
+      Vehicle.find({ approval_status: 'APPROVED' })
+        .select('city vehicle_category')
+        .lean(),
+      Campaign.find({ status: 'ACTIVE' })
+        .select('city')
+        .lean()
+    ]);
+
+    const statsMap = new Map();
+    for (const v of approvedVehicles) {
+      const c = String(v.city || '').trim();
+      if (!c) continue;
+      const key = c.toLowerCase();
+      if (!statsMap.has(key)) {
+        statsMap.set(key, { city: c, total_vehicles: 0, e_rickshaws: 0, taxi_cabs: 0, active_campaigns: 0 });
+      }
+      const entry = statsMap.get(key);
+      entry.total_vehicles += 1;
+      if (v.vehicle_category === 'TAXI_CAB') entry.taxi_cabs += 1;
+      else entry.e_rickshaws += 1;
+    }
+    for (const camp of activeCampaigns) {
+      const c = String(camp.city || '').trim();
+      if (!c) continue;
+      const key = c.toLowerCase();
+      if (!statsMap.has(key)) {
+        statsMap.set(key, { city: c, total_vehicles: 0, e_rickshaws: 0, taxi_cabs: 0, active_campaigns: 0 });
+      }
+      statsMap.get(key).active_campaigns += 1;
+    }
+
+    res.json({
+      city_pricing: cityPricing,
+      ad_spaces: adSpaces,
+      city_stats: Array.from(statsMap.values()),
+      total_approved_vehicles: approvedVehicles.length,
+      credit_per_day_rate: 100
     });
   });
 
