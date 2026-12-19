@@ -375,7 +375,6 @@ async function listStaff(req, res) {
     name: u.name,
     email: u.email,
     mobile: u.mobile,
-    two_factor_enabled: Boolean(u.two_factor_enabled),
     status: u.status,
     last_login_at: u.last_login_at,
     created_at: u.created_at
@@ -391,7 +390,7 @@ async function createStaff(req, res) {
     throw new AppError(403, 'Insufficient permissions to create staff');
   }
 
-  const { name, email, mobile, password, role_code, assigned_state = null, assigned_city = null, assigned_zone = null, avatar_url = null, two_factor_enabled = false } = req.body || {};
+  const { name, email, mobile, password, role_code, assigned_state = null, assigned_city = null, assigned_zone = null, avatar_url = null } = req.body || {};
   const effectiveRole = isCityAdmin ? 'AREA_MANAGER' : role_code;
   if (isStateAdmin && !['CITY_ADMIN', 'AREA_MANAGER'].includes(effectiveRole)) {
     throw new AppError(403, 'State Admin can only create City Admin or Area Manager accounts');
@@ -431,7 +430,6 @@ async function createStaff(req, res) {
       email: email || null,
       mobile: mobile || null,
       password_hash: hash,
-      two_factor_enabled: Boolean(two_factor_enabled),
       status: 'ACTIVE'
     });
   } catch (err) {
@@ -451,7 +449,6 @@ async function createStaff(req, res) {
     name: createdDoc.name,
     email: createdDoc.email,
     mobile: createdDoc.mobile,
-    two_factor_enabled: createdDoc.two_factor_enabled,
     status: createdDoc.status,
     created_at: createdDoc.created_at
   };
@@ -477,7 +474,7 @@ async function updateStaff(req, res) {
     throw new AppError(403, 'Insufficient permissions to update staff');
   }
 
-  const { role_code, assigned_state, assigned_city, assigned_zone, avatar_url, status, two_factor_enabled, password, name, email, mobile } = req.body || {};
+  const { role_code, assigned_state, assigned_city, assigned_zone, avatar_url, status, password, name, email, mobile } = req.body || {};
   const existing = await User.findOne({ _id: id, portal: 'ADMIN' });
   if (!existing) throw new AppError(404, 'Staff user not found');
 
@@ -491,7 +488,7 @@ async function updateStaff(req, res) {
     assertCityAccess(req, existing.assigned_city, 'area manager');
   }
 
-  const before = { role_code: existing.role_code, assigned_state: existing.assigned_state || null, assigned_city: existing.assigned_city || null, assigned_zone: existing.assigned_zone || null, status: existing.status, two_factor_enabled: existing.two_factor_enabled };
+  const before = { role_code: existing.role_code, assigned_state: existing.assigned_state || null, assigned_city: existing.assigned_city || null, assigned_zone: existing.assigned_zone || null, status: existing.status };
   if (role_code && !isCityAdmin && !isStateAdmin) {
     if (!['SUPER_ADMIN', 'STATE_ADMIN', 'CITY_ADMIN', 'AREA_MANAGER', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SUPPORT_STAFF'].includes(role_code)) {
       throw new AppError(400, 'Invalid admin role_code');
@@ -518,7 +515,6 @@ async function updateStaff(req, res) {
   if (avatar_url !== undefined) {
     existing.avatar_url = avatar_url ? await saveBase64Asset(avatar_url, 'avatars', existing.user_uid) : null;
   }
-  if (two_factor_enabled !== undefined) existing.two_factor_enabled = Boolean(two_factor_enabled);
   if (password) existing.password_hash = hashPassword(password);
   await existing.save();
 
@@ -531,7 +527,6 @@ async function updateStaff(req, res) {
     name: existing.name,
     email: existing.email,
     mobile: existing.mobile,
-    two_factor_enabled: existing.two_factor_enabled,
     status: existing.status
   };
 

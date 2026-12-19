@@ -5,7 +5,6 @@ const { authenticate } = require('../middleware/auth');
 const router = express.Router();
 
 router.post('/admin/login', authController.adminLogin);
-router.post('/admin/verify-2fa', authController.verifyAdmin2FA);
 router.post('/client/login', authController.clientLogin);
 router.post('/partner/login', authController.partnerLogin);
 router.post('/google', authController.googleLogin);

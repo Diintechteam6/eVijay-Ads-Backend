@@ -64,7 +64,6 @@ async function authenticate(req, res, next) {
       name: user.name,
       email: user.email,
       mobile: user.mobile,
-      two_factor_enabled: Boolean(user.two_factor_enabled),
       status: user.status,
       session_id: payload.sid || null,
       permissions

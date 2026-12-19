@@ -30,8 +30,6 @@ const userSchema = new mongoose.Schema({
   google_id: { type: String, default: null },
   auth_provider: { type: String, enum: ['LOCAL', 'GOOGLE', 'BOTH'], default: 'LOCAL' },
   avatar_url: { type: String, default: null },
-  two_factor_enabled: { type: Boolean, default: false },
-  two_factor_secret: { type: String, default: null },
   status: { type: String, enum: ['ACTIVE', 'PENDING', 'SUSPENDED', 'INACTIVE', 'INVITED'], default: 'ACTIVE' },
   invite_token: { type: String, default: null },
   invite_expires_at: { type: Date, default: null },

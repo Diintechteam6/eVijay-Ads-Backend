@@ -87,7 +87,6 @@ async function buildUserResponse(userId) {
     mobile: user.mobile,
     auth_provider: user.auth_provider || 'LOCAL',
     avatar_url: user.avatar_url || null,
-    two_factor_enabled: Boolean(user.two_factor_enabled),
     status: user.status,
     permissions: role ? role.permissions : []
   };
@@ -217,58 +216,10 @@ async function adminLogin(req, res) {
     throw new AppError(403, `Please sign in at ${targetPath}.`);
   }
 
-  if (user.two_factor_enabled) {
-    const otp = await createOtpEntry('ADMIN', user.email || user.mobile, 'ADMIN_2FA');
-    const challengeToken = signJwt(
-      { sub: String(user._id), portal: 'ADMIN', identifier: user.email || user.mobile, type: '2fa_challenge' },
-      env.JWT_SECRET,
-      300
-    );
-    return res.json({
-      requires_2fa: true,
-      challenge_token: challengeToken,
-      message: '2FA verification code generated',
-      ...(env.NODE_ENV !== 'production' ? { demo_otp: otp.code } : {})
-    });
-  }
-
   const tokens = await issueTokensForUser(user, req);
   await writeAuditLog({
     actor: user,
     action: 'ADMIN_LOGIN',
-    entityType: 'users',
-    entityId: user._id,
-    ipAddress: req.ip
-  });
-
-  res.json({
-    requires_2fa: false,
-    ...tokens,
-    user: await buildUserResponse(user._id)
-  });
-}
-
-async function verifyAdmin2FA(req, res) {
-  const { challenge_token, otp_code } = req.body || {};
-  if (!challenge_token || !otp_code) {
-    throw new AppError(400, 'challenge_token and otp_code are required');
-  }
-
-  const payload = verifyJwt(challenge_token, env.JWT_SECRET);
-  if (!payload || payload.type !== '2fa_challenge') {
-    throw new AppError(401, 'Invalid or expired 2FA challenge');
-  }
-
-  const user = await User.findOne({ _id: payload.sub, portal: 'ADMIN' });
-  if (!user || user.status !== 'ACTIVE') {
-    throw new AppError(403, 'Admin account not active');
-  }
-
-  await verifyOtpEntry('ADMIN', payload.identifier, 'ADMIN_2FA', otp_code);
-  const tokens = await issueTokensForUser(user, req);
-  await writeAuditLog({
-    actor: user,
-    action: 'ADMIN_2FA_VERIFIED',
     entityType: 'users',
     entityId: user._id,
     ipAddress: req.ip
@@ -428,21 +379,6 @@ async function googleLogin(req, res) {
     if (!user.avatar_url && googleProfile.picture) user.avatar_url = googleProfile.picture;
     user.auth_provider = user.password_hash ? 'BOTH' : 'GOOGLE';
     await user.save();
-
-    if (targetPortal === 'ADMIN' && user.two_factor_enabled) {
-      const otp = await createOtpEntry('ADMIN', user.email || user.mobile, 'ADMIN_2FA');
-      const challengeToken = signJwt(
-        { sub: String(user._id), portal: 'ADMIN', identifier: user.email || user.mobile, type: '2fa_challenge' },
-        env.JWT_SECRET,
-        300
-      );
-      return res.json({
-        requires_2fa: true,
-        challenge_token: challengeToken,
-        message: '2FA verification code generated',
-        ...(env.NODE_ENV !== 'production' ? { demo_otp: otp.code } : {})
-      });
-    }
   } else {
     await assertGlobalUniqueContact({ email: googleProfile.email });
     if (targetPortal === 'ADMIN') {
@@ -936,7 +872,6 @@ async function getMe(req, res) {
 
 module.exports = {
   adminLogin,
-  verifyAdmin2FA,
   clientLogin,
   partnerLogin,
   googleLogin,
