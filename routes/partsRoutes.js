@@ -1,6 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
-const { hashPassword, verifyPassword } = require('../utils/crypto');
+const env = require('../config/env');
+const { hashPassword, verifyPassword, signJwt, verifyJwt } = require('../utils/crypto');
 const { nextCode, isValidObjectId } = require('../utils/codes');
 const { createNotification } = require('../utils/audit');
 const { emitRealtimeEvent } = require('../utils/realtime');
@@ -184,6 +185,33 @@ function serializeListing(doc) {
 
 const router = express.Router();
 
+function issuePartsToken(acc) {
+  return signJwt(
+    {
+      sub: String(acc._id),
+      portal: 'PARTS',
+      role: acc.role,
+      mobile: acc.mobile
+    },
+    env.JWT_SECRET,
+    env.ACCESS_TOKEN_TTL_SECONDS
+  );
+}
+
+function requirePartsAuth(req, _res, next) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    return next(new AppError(401, 'Authentication required'));
+  }
+  const token = header.slice(7).trim();
+  const payload = verifyJwt(token, env.JWT_SECRET);
+  if (!payload || !payload.sub) {
+    return next(new AppError(401, 'Invalid or expired access token'));
+  }
+  req.partsAuth = payload;
+  return next();
+}
+
 router.post('/auth/register', async (req, res) => {
   const { name, mobile, password, role = 'DRIVER', shop_name = '', city = 'Muzaffarpur', area = '' } = req.body || {};
   const cleanRole = role === 'SELLER' ? 'SELLER' : 'DRIVER';
@@ -194,7 +222,7 @@ router.post('/auth/register', async (req, res) => {
   const existing = await PartsAccount.findOne({ mobile: cleanMobile, role: cleanRole });
   if (existing) {
     if (verifyPassword(String(password), existing.password_hash)) {
-      return res.json({ user: serializeAccount(existing) });
+      return res.json({ access_token: issuePartsToken(existing), user: serializeAccount(existing) });
     }
     throw new AppError(409, `A ${cleanRole.toLowerCase()} account with this mobile already exists. Please login.`);
   }
@@ -207,7 +235,7 @@ router.post('/auth/register', async (req, res) => {
     area: area ? String(area).trim() : null,
     password_hash: hashPassword(String(password))
   });
-  res.status(201).json({ user: serializeAccount(doc) });
+  res.status(201).json({ access_token: issuePartsToken(doc), user: serializeAccount(doc) });
 });
 
 router.post('/auth/login', async (req, res) => {
@@ -235,10 +263,10 @@ router.post('/auth/login', async (req, res) => {
   if (!acc || !verifyPassword(String(password), acc.password_hash)) {
     throw new AppError(401, 'Invalid mobile number or password');
   }
-  res.json({ user: serializeAccount(acc) });
+  res.json({ access_token: issuePartsToken(acc), user: serializeAccount(acc) });
 });
 
-router.get('/listings', async (req, res) => {
+router.get('/listings', requirePartsAuth, async (req, res) => {
   await ensureSeededPartsAndSellers();
   const { category = '', city = '', search = '', seller_mobile = '', include_sold = '' } = req.query;
   const query = {};
@@ -254,7 +282,7 @@ router.get('/listings', async (req, res) => {
   res.json({ listings: rows.map(serializeListing) });
 });
 
-router.post('/listings', async (req, res) => {
+router.post('/listings', requirePartsAuth, async (req, res) => {
   const {
     title,
     category = 'Other',
@@ -293,7 +321,7 @@ router.post('/listings', async (req, res) => {
   res.status(201).json({ listing: serializeListing(doc) });
 });
 
-router.patch('/listings/:id/status', async (req, res) => {
+router.patch('/listings/:id/status', requirePartsAuth, async (req, res) => {
   const { status } = req.body || {};
   if (!['ACTIVE', 'SOLD'].includes(status)) {
     throw new AppError(400, 'status must be ACTIVE or SOLD');
@@ -303,13 +331,13 @@ router.patch('/listings/:id/status', async (req, res) => {
   res.json({ listing: serializeListing(doc) });
 });
 
-router.delete('/listings/:id', async (req, res) => {
+router.delete('/listings/:id', requirePartsAuth, async (req, res) => {
   const doc = await PartsListing.findByIdAndDelete(req.params.id);
   if (!doc) throw new AppError(404, 'Part listing not found');
   res.json({ deleted: true });
 });
 
-router.get('/service-requests', async (req, res) => {
+router.get('/service-requests', requirePartsAuth, async (req, res) => {
   const { city = '', area = '' } = req.query;
   const rows = await SupportTicket.find({
     category: 'VEHICLE_MAINTENANCE',
@@ -366,7 +394,7 @@ router.get('/service-requests', async (req, res) => {
   });
 });
 
-router.patch('/service-requests/:id', async (req, res) => {
+router.patch('/service-requests/:id', requirePartsAuth, async (req, res) => {
   const { id } = req.params;
   if (!isValidObjectId(id)) throw new AppError(404, 'Service request not found');
   const { status = 'IN_PROGRESS', provider_name = '', provider_shop = '', provider_mobile = '', note = '' } = req.body || {};
