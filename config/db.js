@@ -183,8 +183,6 @@ const ROLE_DEFINITIONS = [
       'partners:read',
       'vehicles:read',
       'gps:read',
-      'finance:read',
-      'finance:write',
       'support:read',
       'support:write'
     ]

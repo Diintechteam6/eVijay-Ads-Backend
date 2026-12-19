@@ -489,9 +489,10 @@ test('Single-Shop-Per-Vehicle rule blocks Shop B until Shop A expires & frees ve
 });
 
 test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject refund & Paid flow', async () => {
-  const pLogin = await api('POST', '/api/auth/partner/login', { mobile: '9810000003', password: 'Partner@123' });
+  const pLogin = await api('POST', '/api/auth/partner/login', { mobile: '9810000021', password: 'Partner@123' });
   assert.equal(pLogin.status, 200);
   const pToken = pLogin.data.access_token;
+  const withdrawalAmount = 1000;
 
   const earnBefore = await api('GET', '/api/partner/earnings', null, pToken);
   assert.equal(earnBefore.status, 200);
@@ -503,6 +504,13 @@ test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject
   assert.ok(s0.remaining_days > 0);
   assert.ok(Array.isArray(s0.ad_wise_earnings) && s0.ad_wise_earnings.length >= 1);
 
+  const underMinimum = await api('POST', '/api/partner/withdrawals', {
+    amount: withdrawalAmount - 1,
+    payout_method: 'UPI',
+    idempotency_key: 'WDR-UNDER-MIN-TEST'
+  }, pToken);
+  assert.equal(underMinimum.status, 400);
+
   // Cannot withdraw future earnings or more than available balance
   const overdraw = await api('POST', '/api/partner/withdrawals', {
     amount: s0.available_balance + s0.future_earning + 50,
@@ -511,9 +519,9 @@ test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject
   }, pToken);
   assert.equal(overdraw.status, 400);
 
-  // Request ₹50 withdrawal
+  // Withdrawals have a ₹1,000 minimum.
   const wReq1 = await api('POST', '/api/partner/withdrawals', {
-    amount: 50,
+    amount: withdrawalAmount,
     payout_method: 'UPI',
     idempotency_key: 'WDR-TEST-KEY-1'
   }, pToken);
@@ -522,7 +530,7 @@ test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject
 
   // Duplicate idempotency_key must return existing record without double-deducting
   const wReqDup = await api('POST', '/api/partner/withdrawals', {
-    amount: 50,
+    amount: withdrawalAmount,
     payout_method: 'UPI',
     idempotency_key: 'WDR-TEST-KEY-1'
   }, pToken);
@@ -530,8 +538,8 @@ test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject
   assert.equal(wReqDup.data.duplicate_prevented, true);
 
   const earnPending = await api('GET', '/api/partner/earnings', null, pToken);
-  assert.equal(earnPending.data.summary.available_balance, Number((s0.available_balance - 50).toFixed(2)));
-  assert.equal(earnPending.data.summary.pending_withdrawal, 50);
+  assert.equal(earnPending.data.summary.available_balance, Number((s0.available_balance - withdrawalAmount).toFixed(2)));
+  assert.equal(earnPending.data.summary.pending_withdrawal, withdrawalAmount);
 
   // Reject withdrawal -> restores Available Balance back to s0.available_balance
   const rejectRes = await api('PATCH', `/api/admin/finance/withdrawals/${w1Id}`, {
@@ -547,7 +555,7 @@ test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject
 
   // Second request -> Approve -> Mark Paid
   const wReq2 = await api('POST', '/api/partner/withdrawals', {
-    amount: 50,
+    amount: withdrawalAmount,
     payout_method: 'UPI',
     idempotency_key: 'WDR-TEST-KEY-2'
   }, pToken);
@@ -568,8 +576,8 @@ test('Driver Earnings Wallet (completed vs future), duplicate prevention, Reject
   assert.equal(paidRes.data.withdrawal.transaction_id, 'UTR-EVJ-992200');
 
   const earnAfterPaid = await api('GET', '/api/partner/earnings', null, pToken);
-  assert.equal(earnAfterPaid.data.summary.withdrawn_amount, Number((s0.withdrawn_amount + 50).toFixed(2)));
-  assert.equal(earnAfterPaid.data.summary.available_balance, Number((s0.available_balance - 50).toFixed(2)));
+  assert.equal(earnAfterPaid.data.summary.withdrawn_amount, Number((s0.withdrawn_amount + withdrawalAmount).toFixed(2)));
+  assert.equal(earnAfterPaid.data.summary.available_balance, Number((s0.available_balance - withdrawalAmount).toFixed(2)));
 });
 
 test('Socket.IO endpoint mounted & GPS endpoint serves vehicle/driver metadata', async () => {
